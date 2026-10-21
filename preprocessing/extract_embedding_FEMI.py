@@ -13,6 +13,9 @@ Run from preprocessing/ with the FEMI environment:
     python extract_embedding_FEMI.py --crops_dir segmenter_pipeline_eval_output/new_valid/crops
     python extract_embedding_FEMI.py --configs A,C --overwrite
     python extract_embedding_FEMI.py --configs A,B --save_format both
+    python extract_embedding_FEMI.py --crops_dir segmenter_grade_output/crops \
+        --output_dir segmenter_grade_output/femi_embeddings --save_format both \
+        --labels_csv segmenter_grade_output/grade_labels.csv
 
 Outputs in {output_dir}:
     {config}/index.csv              config, dataset, image, filepath per row
@@ -24,7 +27,10 @@ Outputs in {output_dir}:
 vectors.tsv/labels.tsv feed the Embedding Comparator's preprocess_data.py, one
 model per config. Labels drop the extension and focal-plane suffix
 (10080161_0335_110.2_M_0.jpg -> 10080161_0335_110.2_M) and must match across
-configs; a warning is logged if they don't.
+configs; a warning is logged if they don't. With --labels_csv, each label also
+gets the image's --label_cols values from that CSV (keyed by its `image`
+column), e.g. 10080161_0394_135.3_SB|grade=6BB|exp=6|icm=B|te=B|day=D6.
+labels.tsv is rewritten on every run, so it follows the current --labels_csv.
 
 Resumable: configs with saved embeddings are skipped unless --overwrite;
 missing --save_format files are rebuilt from what's saved. The comparison and
@@ -135,10 +141,21 @@ class FEMIEncoder:
 
 # ── Saving ────────────────────────────────────────────────────────────────
 
-def comparator_label(image: str) -> str:
-    """Embedding Comparator label: 10080161_0335_110.2_M_0.jpg -> 10080161_0335_110.2_M."""
+def load_label_suffixes(labels_csv: str, label_cols: list[str]) -> dict[str, str]:
+    """image -> '|col=value|...' appended to its Embedding Comparator label."""
+    table = pd.read_csv(labels_csv, dtype=str).fillna("NA")
+    missing = [c for c in ["image", *label_cols] if c not in table.columns]
+    if missing:
+        sys.exit(f"ERROR: {labels_csv} has no column(s) {missing}")
+    return {row["image"]: "".join(f"|{c}={row[c]}" for c in label_cols)
+            for _, row in table.iterrows()}
+
+
+def comparator_label(image: str, suffixes: dict[str, str] | None = None) -> str:
+    """Embedding Comparator label: 10080161_0335_110.2_M_0.jpg -> 10080161_0335_110.2_M,
+    plus the image's --labels_csv suffix if given."""
     stem = os.path.splitext(image)[0]
-    return stem.rsplit("_", 1)[0]
+    return stem.rsplit("_", 1)[0] + (suffixes or {}).get(image, "")
 
 
 def output_files(out_dir: Path, save_format: str) -> list[Path]:
@@ -165,24 +182,34 @@ def load_saved_embeddings(path: Path) -> np.ndarray:
     return np.loadtxt(path, delimiter="\t", dtype=np.float32, ndmin=2)
 
 
+def write_labels(meta: pd.DataFrame, out_dir: Path, suffixes: dict[str, str] | None) -> None:
+    labels = [comparator_label(image, suffixes) for image in meta["image"]]
+    (out_dir / "labels.tsv").write_text("\n".join(labels) + "\n")
+
+
 def save_embeddings(embeddings: np.ndarray, meta: pd.DataFrame, out_dir: Path,
-                    save_format: str) -> None:
+                    save_format: str, suffixes: dict[str, str] | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     meta.to_csv(out_dir / "index.csv", index=False)
     if save_format in ("npy", "both"):
         np.save(out_dir / "embeddings.npy", embeddings)
     if save_format in ("tsv", "both"):
         np.savetxt(out_dir / "vectors.tsv", embeddings, fmt="%.7g", delimiter="\t")
-        labels = [comparator_label(image) for image in meta["image"]]
-        (out_dir / "labels.tsv").write_text("\n".join(labels) + "\n")
+        write_labels(meta, out_dir, suffixes)
     saved = ", ".join(p.name for p in output_files(out_dir, save_format))
     log.info(f"[{out_dir.name}] saved {embeddings.shape} → {out_dir} ({saved})")
 
 
-def check_comparator_labels(meta_all: pd.DataFrame) -> None:
-    """Exit before extraction if a config's labels would collide."""
+def check_comparator_labels(meta_all: pd.DataFrame, suffixes: dict[str, str] | None) -> None:
+    """Exit before extraction if a config's labels would collide, or if
+    --labels_csv has no row for an image."""
+    if suffixes is not None:
+        unlabeled = sorted(set(meta_all["image"]) - set(suffixes))
+        if unlabeled:
+            sys.exit(f"ERROR: {len(unlabeled)} images have no row in --labels_csv "
+                     f"(e.g. {unlabeled[0]})")
     for config, meta in meta_all.groupby("config"):
-        labels = meta["image"].map(comparator_label)
+        labels = meta["image"].map(lambda image: comparator_label(image, suffixes))
         dupes = labels[labels.duplicated()].unique()
         if len(dupes):
             sys.exit(f"ERROR: [{config}] {len(dupes)} labels.tsv labels are not unique "
@@ -209,6 +236,7 @@ def extract(
     batch_size: int = 64,
     num_workers: int = 4,
     overwrite: bool = False,
+    suffixes: dict[str, str] | None = None,
 ) -> None:
     out_dir = Path(output_dir) / config
 
@@ -216,13 +244,15 @@ def extract(
         if all(p.exists() for p in output_files(out_dir, save_format)):
             log.info(f"[{config}] embeddings already exist in {out_dir} — skipping "
                      "(pass --overwrite to re-extract).")
+            if save_format in ("tsv", "both"):
+                write_labels(pd.read_csv(out_dir / "index.csv"), out_dir, suffixes)
             return
         saved_path = saved_embeddings_path(out_dir)
         if saved_path is not None:
             log.info(f"[{config}] writing --save_format {save_format} from {saved_path} "
                      "(no re-extraction).")
             save_embeddings(load_saved_embeddings(saved_path),
-                            pd.read_csv(out_dir / "index.csv"), out_dir, save_format)
+                            pd.read_csv(out_dir / "index.csv"), out_dir, save_format, suffixes)
             return
 
     log.info(f"[{config}] {len(meta)} frames to embed")
@@ -251,7 +281,7 @@ def extract(
         f"expected ({len(meta)}, {model.embed_dim})"
     )
 
-    save_embeddings(embeddings, meta, out_dir, save_format)
+    save_embeddings(embeddings, meta, out_dir, save_format, suffixes)
 
 
 # ── Comparison ────────────────────────────────────────────────────────────
@@ -349,7 +379,7 @@ def plot_similarity_summary(pairs: pd.DataFrame, out_path: Path, plt) -> None:
     plt.close(fig)
 
 
-HEATMAP_MAX_ROWS = 40
+HEATMAP_MAX_ROWS = 20
 
 
 def plot_similarity_heatmap(pairs: pd.DataFrame, out_path: Path, plt) -> None:
@@ -481,6 +511,15 @@ if __name__ == "__main__":
         help="npy: embeddings.npy; tsv: vectors.tsv + labels.tsv for the Embedding "
              "Comparator's preprocess_data.py; both: all of them (index.csv is always written)",
     )
+    parser.add_argument(
+        "--labels_csv", default=None,
+        help="CSV with an `image` column (e.g. build_grade_frames.py's grade_labels.csv); "
+             "--label_cols values are appended to each labels.tsv label",
+    )
+    parser.add_argument(
+        "--label_cols", default="grade,exp,icm,te,day,timing",
+        help="Comma-separated --labels_csv columns to append (default: %(default)s)",
+    )
     parser.add_argument("--batch_size",  type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--device",      default="cuda" if torch.cuda.is_available() else "cpu")
@@ -500,8 +539,13 @@ if __name__ == "__main__":
     log.info(f"Found configs {configs} under {crops_dir}")
 
     writes_tsv = args.save_format in ("tsv", "both")
+    suffixes = None
+    if args.labels_csv:
+        if not writes_tsv:
+            sys.exit("ERROR: --labels_csv only affects labels.tsv; use --save_format tsv or both")
+        suffixes = load_label_suffixes(args.labels_csv, [c.strip() for c in args.label_cols.split(",")])
     if writes_tsv:
-        check_comparator_labels(meta_all)
+        check_comparator_labels(meta_all, suffixes)
 
     to_extract = [c for c in configs
                   if args.overwrite or saved_embeddings_path(Path(args.output_dir) / c) is None]
@@ -520,6 +564,7 @@ if __name__ == "__main__":
             batch_size   = args.batch_size,
             num_workers  = args.num_workers,
             overwrite    = args.overwrite,
+            suffixes     = suffixes,
         )
 
     if writes_tsv:
