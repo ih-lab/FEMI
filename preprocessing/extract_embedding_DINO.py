@@ -355,12 +355,20 @@ def compare_configs(output_dir: str, configs: list[str]) -> None:
 
 # ── Plots ─────────────────────────────────────────────────────────────────
 
+def _finish(fig, out_path: Path | None, plt):
+    """Save and close `fig` (plot_comparison), or return it to be displayed
+    inline when there is no `out_path` (explore_plots.py)."""
+    if out_path is None:
+        return fig
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
 def _image_label(dataset: str, image: str, n_datasets: int) -> str:
     stem = os.path.splitext(image)[0]
     return f"{dataset}/{stem}" if n_datasets > 1 else stem
 
 
-def plot_similarity_summary(pairs: pd.DataFrame, out_path: Path, plt) -> None:
+def plot_similarity_summary(pairs: pd.DataFrame, plt, out_path: Path | None = None):
     """Distribution of cosine similarity per config pair. Individual images
     are drawn as dots only when there are few enough to read; otherwise a
     box plot, since thousands of dots just paint over the bars."""
@@ -386,14 +394,13 @@ def plot_similarity_summary(pairs: pd.DataFrame, out_path: Path, plt) -> None:
     ax.set_ylabel("Cosine similarity of DINOv2 [CLS] embedding")
     ax.set_title("Same image, different crop pipeline\n(1.0 = DINOv2 output unchanged)")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    return _finish(fig, out_path, plt)
 
 
 HEATMAP_MAX_ROWS = 20
 
 
-def plot_similarity_heatmap(pairs: pd.DataFrame, out_path: Path, plt) -> None:
+def plot_similarity_heatmap(pairs: pd.DataFrame, plt, out_path: Path | None = None):
     """Images (rows) x config pairs (columns), colored by cosine similarity.
     With more images than fit on a page, only the least-similar ones are
     shown — a row per image of the full set exceeds matplotlib's size limit."""
@@ -427,11 +434,10 @@ def plot_similarity_heatmap(pairs: pd.DataFrame, out_path: Path, plt) -> None:
     ax.set_title(title)
     fig.colorbar(im, ax=ax, label="Cosine similarity")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    return _finish(fig, out_path, plt)
 
 
-def plot_embedding_pca(output_dir: str, configs: list[str], out_path: Path, plt) -> None:
+def plot_embedding_pca(output_dir: str, configs: list[str], plt, out_path: Path | None = None):
     """2D PCA of every config's embeddings. Points for the same image are
     joined by a gray line, so long lines = crops that moved DINOv2's output."""
     per_config = {c: load_config_embeddings(output_dir, c) for c in configs}
@@ -472,8 +478,7 @@ def plot_embedding_pca(output_dir: str, configs: list[str], out_path: Path, plt)
     ax.set_title(title)
     ax.legend(title="Pipeline")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    return _finish(fig, out_path, plt)
 
 
 def plot_comparison(output_dir: str, configs: list[str]) -> None:
@@ -490,9 +495,9 @@ def plot_comparison(output_dir: str, configs: list[str]) -> None:
 
     pairs = pd.read_csv(pair_path)
     out = Path(output_dir)
-    plot_similarity_summary(pairs, out / "dino_similarity_summary.png", plt)
-    plot_similarity_heatmap(pairs, out / "dino_similarity_heatmap.png", plt)
-    plot_embedding_pca(output_dir, configs, out / "dino_embedding_pca.png", plt)
+    plot_similarity_summary(pairs, plt, out / "dino_similarity_summary.png")
+    plot_similarity_heatmap(pairs, plt, out / "dino_similarity_heatmap.png")
+    plot_embedding_pca(output_dir, configs, plt, out / "dino_embedding_pca.png")
     log.info(f"Plots written to {out}: dino_similarity_summary.png, "
              "dino_similarity_heatmap.png, dino_embedding_pca.png")
 

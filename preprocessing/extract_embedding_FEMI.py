@@ -23,18 +23,6 @@ Outputs in {output_dir}:
     {config}/vectors.tsv, labels.tsv                     [--save_format tsv/both]
     pairwise_similarity.csv, summary.csv   cosine/L2 per image and per config pair
     femi_similarity_summary.png, femi_similarity_heatmap.png, femi_embedding_pca.png
-
-vectors.tsv/labels.tsv feed the Embedding Comparator's preprocess_data.py, one
-model per config. Labels drop the extension and focal-plane suffix
-(10080161_0335_110.2_M_0.jpg -> 10080161_0335_110.2_M) and must match across
-configs; a warning is logged if they don't. With --labels_csv, each label also
-gets the image's --label_cols values from that CSV (keyed by its `image`
-column), e.g. 10080161_0394_135.3_SB|grade=6BB|exp=6|icm=B|te=B|day=D6.
-labels.tsv is rewritten on every run, so it follows the current --labels_csv.
-
-Resumable: configs with saved embeddings are skipped unless --overwrite;
-missing --save_format files are rebuilt from what's saved. The comparison and
-plots always rerun. Plots need matplotlib.
 """
 
 from __future__ import annotations
@@ -344,12 +332,20 @@ def compare_configs(output_dir: str, configs: list[str]) -> None:
 
 # ── Plots ─────────────────────────────────────────────────────────────────
 
+def _finish(fig, out_path: Path | None, plt):
+    """Save and close `fig` (plot_comparison), or return it to be displayed
+    inline when there is no `out_path` (explore_plots.py)."""
+    if out_path is None:
+        return fig
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
 def _image_label(dataset: str, image: str, n_datasets: int) -> str:
     stem = os.path.splitext(image)[0]
     return f"{dataset}/{stem}" if n_datasets > 1 else stem
 
 
-def plot_similarity_summary(pairs: pd.DataFrame, out_path: Path, plt) -> None:
+def plot_similarity_summary(pairs: pd.DataFrame, plt, out_path: Path | None = None):
     """Distribution of cosine similarity per config pair. Individual images
     are drawn as dots only when there are few enough to read; otherwise a
     box plot, since thousands of dots just paint over the bars."""
@@ -375,14 +371,13 @@ def plot_similarity_summary(pairs: pd.DataFrame, out_path: Path, plt) -> None:
     ax.set_ylabel("Cosine similarity of FEMI [CLS] embedding")
     ax.set_title("Same image, different crop pipeline\n(1.0 = FEMI output unchanged)")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    return _finish(fig, out_path, plt)
 
 
 HEATMAP_MAX_ROWS = 20
 
 
-def plot_similarity_heatmap(pairs: pd.DataFrame, out_path: Path, plt) -> None:
+def plot_similarity_heatmap(pairs: pd.DataFrame, plt, out_path: Path | None = None):
     """Images (rows) x config pairs (columns), colored by cosine similarity.
     With more images than fit on a page, only the least-similar ones are
     shown — a row per image of the full set exceeds matplotlib's size limit."""
@@ -416,11 +411,10 @@ def plot_similarity_heatmap(pairs: pd.DataFrame, out_path: Path, plt) -> None:
     ax.set_title(title)
     fig.colorbar(im, ax=ax, label="Cosine similarity")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    return _finish(fig, out_path, plt)
 
 
-def plot_embedding_pca(output_dir: str, configs: list[str], out_path: Path, plt) -> None:
+def plot_embedding_pca(output_dir: str, configs: list[str], plt, out_path: Path | None = None):
     """2D PCA of every config's embeddings. Points for the same image are
     joined by a gray line, so long lines = crops that moved FEMI's output."""
     per_config = {c: load_config_embeddings(output_dir, c) for c in configs}
@@ -461,8 +455,7 @@ def plot_embedding_pca(output_dir: str, configs: list[str], out_path: Path, plt)
     ax.set_title(title)
     ax.legend(title="Pipeline")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    return _finish(fig, out_path, plt)
 
 
 def plot_comparison(output_dir: str, configs: list[str]) -> None:
@@ -479,9 +472,9 @@ def plot_comparison(output_dir: str, configs: list[str]) -> None:
 
     pairs = pd.read_csv(pair_path)
     out = Path(output_dir)
-    plot_similarity_summary(pairs, out / "femi_similarity_summary.png", plt)
-    plot_similarity_heatmap(pairs, out / "femi_similarity_heatmap.png", plt)
-    plot_embedding_pca(output_dir, configs, out / "femi_embedding_pca.png", plt)
+    plot_similarity_summary(pairs, plt, out / "femi_similarity_summary.png")
+    plot_similarity_heatmap(pairs, plt, out / "femi_similarity_heatmap.png")
+    plot_embedding_pca(output_dir, configs, plt, out / "femi_embedding_pca.png")
     log.info(f"Plots written to {out}: femi_similarity_summary.png, "
              "femi_similarity_heatmap.png, femi_embedding_pca.png")
 

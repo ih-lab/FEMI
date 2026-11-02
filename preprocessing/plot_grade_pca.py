@@ -31,7 +31,6 @@ import logging
 from pathlib import Path
 
 import matplotlib
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -80,6 +79,31 @@ STAGE_GROUPS = [
 
 def stage_from_image(image: str) -> str:
     return image.rsplit("_", 2)[1]
+
+
+def load_grade_data(embeddings_dir, config: str, labels_csv) -> tuple[np.ndarray, pd.DataFrame, str]:
+    """A pipeline's embeddings, its index merged with grade_labels.csv (same
+    row order), and the model name (FEMI / DINOv2) from the folder name."""
+    config_dir = Path(embeddings_dir) / config
+    emb = np.load(config_dir / "embeddings.npy")
+    meta = pd.read_csv(config_dir / "index.csv")[["image"]].merge(
+        pd.read_csv(labels_csv, dtype=str, keep_default_na=False),
+        on="image", how="left", validate="one_to_one")
+    if meta["embryo_id"].isna().any():
+        raise SystemExit(f"ERROR: {config_dir} has images missing from {labels_csv}")
+    model = Path(embeddings_dir).name.replace("_embeddings", "").upper()
+    model = {"FEMI": "FEMI", "DINO": "DINOv2"}.get(model, model)
+    return emb, meta, model
+
+
+def finish(fig, out_path: Path | None, **savefig_kwargs):
+    """Save and close `fig` (the scripts), or return it to be displayed
+    inline when there is no `out_path` (explore_plots.py)."""
+    if out_path is None:
+        return fig
+    fig.savefig(out_path, **savefig_kwargs)
+    plt.close(fig)
+    log.info(f"Wrote {out_path}")
 
 
 def pca_2d(emb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -133,7 +157,8 @@ def _scatter_graded(ax, fig, coords, level: np.ndarray, groups, ungraded_label: 
         ax.legend(loc="best", fontsize=8, frameon=False, labelcolor=TEXT_MUTED)
 
 
-def plot_groups(coords, axis_labels, values: pd.Series, groups, title: str, out_path: Path) -> None:
+def plot_groups(coords, axis_labels, values: pd.Series, groups, title: str,
+                out_path: Path | None = None):
     """Every embryo colored by its group's position on the grade ramp."""
     level = np.full(len(values), -1)
     for i, (_, members) in enumerate(groups):
@@ -143,14 +168,12 @@ def plot_groups(coords, axis_labels, values: pd.Series, groups, title: str, out_
     style_axes(ax, axis_labels, show_x=True, show_y=True)
     ax.set_title(title, color=TEXT, fontsize=12)
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150, facecolor="white")
-    plt.close(fig)
-    log.info(f"Wrote {out_path}")
+    return finish(fig, out_path, dpi=150, facecolor="white")
 
 
 def plot_quality_within_expansion(coords, axis_labels, exp_values: pd.Series, icm_values: pd.Series,
                                    te_values: pd.Series, exp_filter: str, where: str,
-                                   out_path: Path) -> None:
+                                   out_path: Path | None = None):
     """
     ICM and TE grade, colored ONLY for embryos at expansion == exp_filter;
     everything else (wrong expansion, or missing ICM/TE) is gray - isolates
@@ -183,12 +206,10 @@ def plot_quality_within_expansion(coords, axis_labels, exp_values: pd.Series, ic
     fig.suptitle(f"Quality (ICM / TE) within expansion {exp_filter}\n{where}",
                 color=TEXT, fontsize=12, y=1.02)
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150, facecolor="white", bbox_inches="tight")
-    plt.close(fig)
-    log.info(f"Wrote {out_path}")
+    return finish(fig, out_path, dpi=150, facecolor="white", bbox_inches="tight")
 
 
-def plot_hour(coords, axis_labels, hours: np.ndarray, title: str, out_path: Path) -> None:
+def plot_hour(coords, axis_labels, hours: np.ndarray, title: str, out_path: Path | None = None):
     fig, ax = plt.subplots(figsize=(7, 5.8))
     order = np.argsort(hours)   # later frames on top
     # A few far-off frames (late-graded embryos, D4/D7) would stretch the ramp
@@ -203,12 +224,11 @@ def plot_hour(coords, axis_labels, hours: np.ndarray, title: str, out_path: Path
     style_axes(ax, axis_labels, show_x=True, show_y=True)
     ax.set_title(title, color=TEXT, fontsize=12)
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150, facecolor="white")
-    plt.close(fig)
-    log.info(f"Wrote {out_path}")
+    return finish(fig, out_path, dpi=150, facecolor="white")
 
 
 if __name__ == "__main__":
+    matplotlib.use("Agg")
     parser = argparse.ArgumentParser()
     parser.add_argument("--embeddings_dir", default=str(GRADE_DIR / "femi_embeddings"),
                         help="extract_embedding_*.py output dir ({dir}/{config}/embeddings.npy)")
@@ -230,17 +250,7 @@ if __name__ == "__main__":
                              "smaller = tighter clumps.")
     args = parser.parse_args()
 
-    # Load embeddings and metadata
-    config_dir = Path(args.embeddings_dir) / args.config
-    emb = np.load(config_dir / "embeddings.npy")
-    meta = pd.read_csv(config_dir / "index.csv")[["image"]].merge(
-        pd.read_csv(args.labels_csv, dtype=str, keep_default_na=False),
-        on="image", how="left", validate="one_to_one")
-    if meta["embryo_id"].isna().any():
-        raise SystemExit(f"ERROR: {config_dir} has images missing from {args.labels_csv}")
-
-    model = Path(args.embeddings_dir).name.replace("_embeddings", "").upper()
-    model = {"FEMI": "FEMI", "DINO": "DINOv2"}.get(model, model)
+    emb, meta, model = load_grade_data(args.embeddings_dir, args.config, args.labels_csv)
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
 

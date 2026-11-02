@@ -733,19 +733,18 @@ def default_model_name(weights_path):
 # ---------------------------------------------------------------------------
 
 def _import_pyplot(out_path):
-    """matplotlib.pyplot (Agg backend), or None with a warning if not installed."""
+    """matplotlib.pyplot, or None with a warning if not installed. main() picks
+    the headless Agg backend; explore_plots.py keeps its inline one."""
     try:
-        import matplotlib
-        matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
-        print(f"WARNING: matplotlib not installed, skipping {os.path.basename(out_path)} "
+        print(f"WARNING: matplotlib not installed, skipping {os.path.basename(out_path or 'plot')} "
               "(pip install matplotlib to enable; the numbers are still in the CSVs).")
         return None
     return plt
 
 
-def plot_threshold_sweep(sweep_rows, out_path):
+def plot_threshold_sweep(sweep_rows, out_path=None):
     plt = _import_pyplot(out_path)
     if plt is None:
         return
@@ -767,13 +766,15 @@ def plot_threshold_sweep(sweep_rows, out_path):
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote threshold-sweep plot to {os.path.abspath(out_path)} "
           f"(dashed vertical line = best mean-Dice threshold per model).")
 
 
-def plot_benchmark_dice_iou(summary_rows, per_image_rows, threshold, out_path):
+def plot_benchmark_dice_iou(summary_rows, per_image_rows, threshold, out_path=None):
     """Mean Dice/IoU per model at `threshold`, with +/-1 std error bars."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -817,12 +818,14 @@ def plot_benchmark_dice_iou(summary_rows, per_image_rows, threshold, out_path):
     ax.grid(axis="y", alpha=0.3)
     ax.axhline(1.0, color="gray", linewidth=0.5, alpha=0.4)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote benchmark Dice/IoU bar chart to {os.path.abspath(out_path)}")
 
 
-def plot_per_image_dice_iou(per_image_rows, threshold, out_path):
+def plot_per_image_dice_iou(per_image_rows, threshold, out_path=None):
     """Per-image Dice/IoU distributions per model (box plot + jittered points)."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -866,12 +869,14 @@ def plot_per_image_dice_iou(per_image_rows, threshold, out_path):
     fig.suptitle("Per-image score distribution (box = quartiles; dots = individual images)",
                  fontsize=11, y=1.02)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120, bbox_inches="tight")
     plt.close(fig)
     print(f"Wrote per-image Dice/IoU distribution plot to {os.path.abspath(out_path)}")
 
 
-def plot_calibration(calibration_curves, out_path):
+def plot_calibration(calibration_curves, out_path=None):
     plt = _import_pyplot(out_path)
     if plt is None:
         return
@@ -890,6 +895,8 @@ def plot_calibration(calibration_curves, out_path):
     ax.legend(fontsize=8)
     ax.grid(alpha=0.3)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote calibration plot to {os.path.abspath(out_path)}")
@@ -899,7 +906,7 @@ def plot_calibration(calibration_curves, out_path):
 # Plots: --mode pipeline
 # ---------------------------------------------------------------------------
 
-def plot_pipeline_dice_iou(summary_all, per_image_rows, out_path):
+def plot_pipeline_dice_iou(summary_all, per_image_rows, out_path=None):
     """Mean Tier-2 Dice/IoU +/- std per config, all datasets combined."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -936,12 +943,14 @@ def plot_pipeline_dice_iou(summary_all, per_image_rows, out_path):
     ax.legend(loc="lower right")
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote pipeline Dice/IoU bar chart to {os.path.abspath(out_path)}")
 
 
-def plot_pipeline_bbox_metrics(summary_all, out_path):
+def plot_pipeline_bbox_metrics(summary_all, out_path=None):
     """Bbox IoU vs. GT and embryo recall-in-bbox per config."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -972,12 +981,14 @@ def plot_pipeline_bbox_metrics(summary_all, out_path):
     ax.legend(loc="lower right")
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote pipeline bbox-metrics bar chart to {os.path.abspath(out_path)}")
 
 
-def plot_pipeline_failure_rates(summary_all, out_path):
+def plot_pipeline_failure_rates(summary_all, out_path=None):
     """Failure-mode rates per config (lower is better)."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -1009,12 +1020,14 @@ def plot_pipeline_failure_rates(summary_all, out_path):
     ax.legend(loc="upper right", fontsize=8)
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote pipeline failure-rate bar chart to {os.path.abspath(out_path)}")
 
 
-def plot_pipeline_per_image_box(per_image_rows, out_path):
+def plot_pipeline_per_image_box(per_image_rows, out_path=None):
     """Per-image Tier-2 Dice/IoU distributions per config (box plot + points)."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -1052,12 +1065,14 @@ def plot_pipeline_per_image_box(per_image_rows, out_path):
     fig.suptitle("Per-image pipeline score distribution, all datasets combined\n"
                 "(box = quartiles; dots = individual images)", fontsize=11, y=1.03)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120, bbox_inches="tight")
     plt.close(fig)
     print(f"Wrote per-image pipeline Dice/IoU distribution plot to {os.path.abspath(out_path)}")
 
 
-def plot_pipeline_by_dataset(summary_by_dataset, out_path, metric="tier2_dice", title_metric="Dice"):
+def plot_pipeline_by_dataset(summary_by_dataset, out_path=None, metric="tier2_dice", title_metric="Dice"):
     """Mean `metric` per dataset source, one bar per config."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -1085,12 +1100,14 @@ def plot_pipeline_by_dataset(summary_by_dataset, out_path, metric="tier2_dice", 
     ax.legend(fontsize=8)
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote per-dataset breakdown plot to {os.path.abspath(out_path)}")
 
 
-def plot_pipeline_resources(resource_rows, out_path):
+def plot_pipeline_resources(resource_rows, out_path=None):
     """
     3-panel deployability figure for pipeline configs:
       1. End-to-end latency (mean +/- 1 std, ms/image, CPU)
@@ -1163,12 +1180,14 @@ def plot_pipeline_resources(resource_rows, out_path):
     fig.suptitle("Pipeline deployability: time + storage (all datasets combined)",
                  fontsize=11, y=1.02)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120, bbox_inches="tight")
     plt.close(fig)
     print(f"Wrote pipeline time/storage plot to {os.path.abspath(out_path)}")
 
 
-def plot_pipeline_latency_box(per_image_rows, out_path):
+def plot_pipeline_latency_box(per_image_rows, out_path=None):
     """Per-image end-to-end latency distribution per pipeline config (box plot)."""
     plt = _import_pyplot(out_path)
     if plt is None:
@@ -1205,6 +1224,8 @@ def plot_pipeline_latency_box(per_image_rows, out_path):
                  "box = quartiles; dots = individual images")
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
+    if out_path is None:
+        return fig
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     print(f"Wrote per-image latency distribution plot to {os.path.abspath(out_path)}")
@@ -1437,6 +1458,26 @@ def run_model_mode(args):
 # ---------------------------------------------------------------------------
 # --mode pipeline
 # ---------------------------------------------------------------------------
+
+def read_pipeline_outputs(output_dir):
+    """The rows run_pipeline_mode() plots, read back from the CSVs it wrote,
+    so the plot_pipeline_* figures can be redrawn without re-running
+    segmentation (explore_plots.py). Empty cells come back as None, as in
+    the rows run_pipeline_mode() builds."""
+    import pandas as pd
+
+    def rows(name):
+        df = pd.read_csv(os.path.join(output_dir, name))
+        return df.astype(object).where(df.notna(), None).to_dict("records")
+
+    summary_rows = rows("pipeline_summary.csv")
+    return {
+        "per_image_rows": rows("pipeline_per_image_metrics.csv"),
+        "summary_all": [r for r in summary_rows if r["dataset"] == "ALL"],
+        "summary_by_dataset": [r for r in summary_rows if r["dataset"] != "ALL"],
+        "resource_rows": rows("pipeline_resources.csv"),
+    }
+
 
 def run_pipeline_mode(args):
     if args.images_dir:
@@ -1742,6 +1783,12 @@ def build_arg_parser():
 def main():
     parser = build_arg_parser()
     args = parser.parse_args()
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")   # headless; _import_pyplot warns per plot if missing
+    except ImportError:
+        pass
 
     if args.output_dir is None:
         args.output_dir = {"model": "segmenter_eval_output",
