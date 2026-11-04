@@ -16,10 +16,12 @@ Run from preprocessing/ with the FEMI environment:
     python plot_grade_errors.py --all                            # every model and dataset
 
 Outputs in {report folder}/errors_{config}/:
-    grade_prob_hist.png      per grade: P(poor) of the truly good and the truly poor
-                             embryos; bars on the wrong side of the cutoff highlighted
+    grade_prob_hist.png      per grade: P(poor) of the embryos labeled good and labeled
+                             poor, overlaid as % of each label; the misclassified part of
+                             each (wrong side of the cutoff) has a stronger fill
     errors_{grade}.png       misclassified crops, good called poor and poor called good,
-                             each with a P(poor) bar, the true grade and the other configs' P
+                             each with a P(poor) bar (in its label's color), the true grade
+                             and the other configs' P
     wrong.csv                every misclassified embryo, most confident first
 """
 
@@ -48,8 +50,11 @@ REPORTS = {
 MODEL_NAMES = {"original": "Original FEMI", "probe": "FEMI probe", "resnet": "ResNet-18"}
 DATASET_NAMES = {"scope2022": "Scope2022", "wcm2019": "WCM 2019"}
 SCORE_NAMES = {"icm": "ICM score", "te": "TE score", "bs": "BS"}
-CORRECT, WRONG = "#b4b3ae", "#6250d6"   # neutral for correct calls, one highlight hue for errors
-N_BINS = 40
+# Embryologist's label; slots 7 and 4 of the dataviz palette, since slots 1-3 mean
+# pipelines A-C in the other plots (validated pair: CVD dE 38; amber is low contrast,
+# so every panel also names the groups and counts in text).
+GOOD, POOR = "#6250d6", "#eda100"
+N_BINS = 20
 
 log = logging.getLogger(__name__)
 
@@ -88,44 +93,56 @@ def pick(wrong: pd.DataFrame, error: str, n: int, how: str, seed: int) -> pd.Dat
 # ── Plots ─────────────────────────────────────────────────────────────────
 
 def plot_histograms(table: pd.DataFrame, threshold: float, title: str, plt, out_path: Path) -> None:
-    """Columns = grades; top row truly good, bottom row truly poor embryos. Bars
-    on the wrong side of the cutoff (errors) are highlighted."""
+    """One panel per grade: P(poor) of the embryos labeled good and those labeled
+    poor, overlaid, each as % of its own label so the shapes compare despite the
+    different group sizes. The part of each histogram on the wrong side of the
+    cutoff (the misclassified embryos) has a stronger fill."""
     grades = [g for g in GRADE_LABELS if g in set(table["model"])]
     edges = np.linspace(0, 1, N_BINS + 1)
-    fig, axes = plt.subplots(2, len(grades), figsize=(4.4 * len(grades), 7.0), squeeze=False,
-                             sharex=True, facecolor=SURFACE)
-    for col, grade in enumerate(grades):
+    fig, axes = plt.subplots(1, len(grades), figsize=(4.6 * len(grades), 4.6), squeeze=False,
+                             facecolor=SURFACE)
+    for ax, grade in zip(axes[0], grades):
+        _style(ax)
         t = table[table["model"] == grade]
-        col_name, cutoff = GRADE_LABELS[grade]
-        for row, (truth, error, wrong_side) in enumerate(
-                [(0, "good called poor", edges[:-1] >= threshold),
-                 (1, "poor called good", edges[1:] <= threshold)]):
-            ax = axes[row, col]
-            _style(ax)
+        lines, errors = [], []
+        # label, color, error type, bins on the wrong side of the cutoff
+        groups = [(0, GOOD, "good called poor", edges[:-1] >= threshold),
+                  (1, POOR, "poor called good", edges[1:] <= threshold)]
+        for truth, color, error, wrong_side in groups:
             sub = t[t["truth_poor"] == truth]
-            counts, _ = np.histogram(sub["p"], bins=edges)
-            ax.bar(edges[:-1], counts, width=np.diff(edges), align="edge",
-                   color=np.where(wrong_side, WRONG, CORRECT), edgecolor=SURFACE, lw=1)
-            ax.axvline(threshold, color=INK, lw=1, ls="--")
-            ax.set_yscale("symlog", linthresh=10)
-            ax.set_ylim(0, counts.max() * 1.6)
-            ax.set_xlim(0, 1)
+            pct = 100 * np.histogram(sub["p"], bins=edges)[0] / max(len(sub), 1)
+            ax.bar(edges[:-1][~wrong_side], pct[~wrong_side], width=np.diff(edges)[~wrong_side],
+                   align="edge", color=color, alpha=0.15, lw=0)
+            # misclassified: stronger fill plus hatching, visible even where it is thin
+            ax.bar(edges[:-1][wrong_side], pct[wrong_side], width=np.diff(edges)[wrong_side],
+                   align="edge", facecolor=color, alpha=0.6, hatch="////", edgecolor=SURFACE, lw=0)
+            lines.append((pct, color))
             n_wrong = int((sub["error"] == error).sum())
-            truth_text = (f"truly good  ({SCORE_NAMES[grade]} < {cutoff})" if truth == 0
-                          else f"truly poor  ({SCORE_NAMES[grade]} ≥ {cutoff})")
-            truth_text += f"\n{error}: {n_wrong} of {len(sub)} ({100 * n_wrong / max(len(sub), 1):.1f}%)"
-            ax.set_title(f"{MODEL_TITLES[grade]}\n{truth_text}" if row == 0 else truth_text,
-                         fontsize=10, color=INK, loc="left")
-            if col == 0:
-                ax.set_ylabel("embryos (log scale above 10)", color=INK)
-            if row == 1:
-                ax.set_xlabel("model's P(poor)", color=INK)
-    fig.legend([plt.Rectangle((0, 0), 1, 1, color=CORRECT), plt.Rectangle((0, 0), 1, 1, color=WRONG),
+            label = "poor" if truth else "good"
+            errors.append(f"labeled {label} (n = {len(sub)}): {n_wrong} called "
+                          f"{'good' if truth else 'poor'} ({100 * n_wrong / max(len(sub), 1):.1f}%)")
+        # outlines on top of both fills, so each shape stays visible where they overlap
+        for pct, color in lines:
+            ax.stairs(pct, edges, color=color, lw=2)
+        ax.axvline(threshold, color=INK, lw=1, ls="--")
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, max(pct.max() for pct, _ in lines) * 1.05)
+        ax.set_xlabel("model's P(poor)", color=INK)
+        if ax is axes[0, 0]:
+            ax.set_ylabel(f"% of embryos with that label (bins of {1 / N_BINS:g})", color=INK)
+        ax.set_title(f"{MODEL_TITLES[grade]}\n" + "\n".join(errors), fontsize=10, color=INK, loc="left")
+    fig.legend([plt.Line2D([0], [0], color=GOOD, lw=2), plt.Line2D([0], [0], color=POOR, lw=2),
+                plt.Rectangle((0, 0), 1, 1, color=INK_MUTED, alpha=0.15),
+                plt.Rectangle((0, 0), 1, 1, facecolor=INK_MUTED, alpha=0.6, hatch="////",
+                              edgecolor=SURFACE, lw=0),
                 plt.Line2D([0], [0], color=INK, lw=1, ls="--")],
-               ["called correctly", "misclassified", f"cutoff {threshold:g}"],
-               frameon=False, fontsize=9, labelcolor=INK, loc="upper right", ncol=3)
-    fig.suptitle(f"Where the model's P(poor) falls\n{title}", color=INK, x=0.02, ha="left", fontsize=12)
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+               ["labeled good", "labeled poor", "light fill: called correctly",
+                "hatched fill: misclassified (wrong side of cutoff)", f"cutoff {threshold:g}"],
+               frameon=False, fontsize=9, labelcolor=INK, loc="lower center",
+               ncol=5 if len(grades) >= 3 else 3)   # two rows when the figure is narrow
+    fig.suptitle(f"Where the model's P(poor) falls, by the embryologist's label\n{title}",
+                 color=INK, x=0.02, ha="left", fontsize=12)
+    fig.tight_layout(rect=(0, 0.06 if len(grades) >= 3 else 0.1, 1, 0.97))
     fig.savefig(out_path, dpi=150, facecolor=SURFACE)
     plt.close(fig)
 
@@ -168,7 +185,7 @@ def plot_gallery(table: pd.DataFrame, grade: str, config: str, configs: list[str
             with Image.open(r["filepath"]) as im:
                 ax.imshow(im.convert("RGB"))
             # P(poor) bar: track, fill up to p, tick at the cutoff
-            for x, w, color in ((0, 1, GRID), (0, r["p"], WRONG)):
+            for x, w, color in ((0, 1, GRID), (0, r["p"], POOR if r["truth_poor"] else GOOD)):
                 ax.add_patch(plt.Rectangle((x, -0.08), w, 0.05, transform=ax.transAxes,
                                            color=color, clip_on=False))
             ax.plot([threshold, threshold], [-0.095, -0.015], transform=ax.transAxes, color=INK,
