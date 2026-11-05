@@ -1,52 +1,22 @@
 """
-DINOv2 version of extract_embedding_FEMI.py
----------------------
-Extracts and saves DINOv2 [CLS] embeddings for the cropped images written by
-`eval_segmenter.py --mode pipeline --save-crops`, then compares the
-embeddings of the same image across pipeline configs. Inference only: the
-pretrained DINOv2 encoder is never trained or updated.
+[CLS] embeddings of each crop pipeline's crops, and how much they change between
+pipelines (adapted from Shenni's extract_embeddings.py; inference only). --encoder
+picks FEMI or DINOv2 (a general-purpose ViT, facebook/dinov2-large by default,
+1024-dim like FEMI); DINOv2 weights download from the Hugging Face Hub on first use,
+or pass a local copy with --dino_model (needs transformers >= 4.31).
 
-Input layout: {crops_dir}/{config}/{dataset}/{image}
+Reads {crops_dir}/{config}/{dataset}/{image} and writes, per config,
+{output_dir}/{config}/index.csv plus embeddings.npy and/or vectors.tsv + labels.tsv
+(--save_format; the TSVs feed the Embedding Comparator). Then writes
+pairwise_similarity.csv, summary.csv and similarity plots across configs.
+Configs with saved embeddings are skipped unless --overwrite.
 
-Run from preprocessing/ with the FEMI environment (needs transformers >= 4.31).
-The first run downloads the weights from the Hugging Face Hub; on a node
-without internet, pass a local copy with --model.
-    python extract_embedding_DINO.py
-    python extract_embedding_DINO.py --crops_dir segmenter_pipeline_eval_output/new_valid/crops
-    python extract_embedding_DINO.py --configs A,C --overwrite
-    python extract_embedding_DINO.py --configs A,B --save_format both
-    python extract_embedding_DINO.py --model facebook/dinov2-base --output_dir segmenter_crops_output/dinov2_base_embeddings
-    python extract_embedding_DINO.py --crops_dir segmenter_grade_output/crops \
-        --output_dir segmenter_grade_output/dino_embeddings --save_format both \
-        --labels_csv segmenter_grade_output/grade_labels.csv
-
-Model: facebook/dinov2-large by default, a ViT-L like FEMI, so both give
-1024-dim embeddings. small/base/giant give 384/768/1536. The embedding is
-pooler_output, the [CLS] token after the final layer norm.
-
-Preprocessing matches FEMI (resize straight to 224x224, ImageNet
-normalization) rather than DINOv2's default image processor, which resizes
-to 256 and center-crops 224: that crop would cut off the crop edges the
-pipelines differ on, and would make the two models see different pixels.
-
-Outputs in {output_dir}:
-    {config}/index.csv              config, dataset, image, filepath per row
-    {config}/embeddings.npy         (N, D)               [--save_format npy/both]
-    {config}/vectors.tsv, labels.tsv                     [--save_format tsv/both]
-    pairwise_similarity.csv, summary.csv   cosine/L2 per image and per config pair
-    dino_similarity_summary.png, dino_similarity_heatmap.png, dino_embedding_pca.png
-
-vectors.tsv/labels.tsv feed the Embedding Comparator's preprocess_data.py, one
-model per config. Labels drop the extension and focal-plane suffix
-(10080161_0335_110.2_M_0.jpg -> 10080161_0335_110.2_M) and must match across
-configs; a warning is logged if they don't. With --labels_csv, each label also
-gets the image's --label_cols values from that CSV (keyed by its `image`
-column), e.g. 10080161_0394_135.3_SB|grade=6BB|exp=6|icm=B|te=B|day=D6.
-labels.tsv is rewritten on every run, so it follows the current --labels_csv.
-
-Resumable: configs with saved embeddings are skipped unless --overwrite;
-missing --save_format files are rebuilt from what's saved. The comparison and
-plots always rerun. Plots need matplotlib.
+Run from preprocessing/ (writes {femi,dino}_embeddings/ under outputs/wcm2019_grade):
+    python -m embeddings.extract_embedding
+    python -m embeddings.extract_embedding --encoder dino
+    python -m embeddings.extract_embedding --configs A,C --overwrite
+    python -m embeddings.extract_embedding --save_format both \\
+        --labels_csv outputs/wcm2019_grade/grade_labels.csv
 """
 
 from __future__ import annotations
@@ -64,12 +34,13 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_CROPS_DIR = SCRIPT_DIR / "segmenter_crops_output" / "crops"
-DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "segmenter_crops_output" / "dino_embeddings"
-DEFAULT_DINO_MODEL = "facebook/dinov2-large"
+from config import FEMI_CKPT, WCM_GRADE_DIR
+
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 SAVE_FORMATS = ("npy", "tsv", "both")
+ENCODER_NAMES = {"femi": "FEMI", "dino": "DINOv2"}   # --encoder -> name in plots and logs
+# ViT-L like FEMI; small / base / giant give 384 / 768 / 1536 dims.
+DEFAULT_DINO_MODEL = "facebook/dinov2-large"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -121,22 +92,20 @@ def discover_crops(crops_dir: Path, configs: list[str] | None) -> pd.DataFrame:
 
 # ── Model ─────────────────────────────────────────────────────────────────
 
-class DINOv2Encoder:
-    """DINOv2 encoder with the same input preprocessing as FEMIEncoder in
-    extract_embedding_FEMI.py (224x224, [0, 1], ImageNet normalization -
-    also DINOv2's own mean/std).
-    224 is a multiple of DINOv2's 14-px patches; position embeddings are
-    interpolated from the 518-px pretraining size by the model."""
+class FEMIEncoder:
+    """FEMI's ViT-MAE encoder with the same input preprocessing as
+    main_pretrain.py (224x224, [0, 1], ImageNet normalization)."""
 
+    embed_dim = 1024
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
     std  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-    def __init__(self, model_name: str, device: str = "cuda"):
-        from transformers import Dinov2Model
+    def __init__(self, checkpoint_path: str, device: str = "cuda"):
+        from transformers import ViTMAEModel
 
         self.device = device
-        self.model = Dinov2Model.from_pretrained(model_name).to(device).eval()
-        self.embed_dim = self.model.config.hidden_size
+        self.model = ViTMAEModel.from_pretrained(checkpoint_path, mask_ratio=0.0).to(device).eval()
+        self.num_patches = self.model.embeddings.patch_embeddings.num_patches
 
     def preprocess(self, img: Image.Image) -> torch.Tensor:
         arr = np.asarray(img.resize((224, 224), Image.BILINEAR), dtype=np.float32) / 255.0
@@ -146,8 +115,31 @@ class DINOv2Encoder:
     @torch.no_grad()
     def get_embeddings(self, batch: torch.Tensor) -> np.ndarray:
         batch = batch.to(self.device)
+        # mask_ratio=0 keeps every patch; a fixed noise keeps patch order deterministic
+        noise = torch.arange(self.num_patches, dtype=torch.float32, device=self.device)
+        noise = noise.expand(batch.shape[0], -1)
+        hidden = self.model(pixel_values=batch, noise=noise).last_hidden_state
+        return hidden[:, 0].cpu().numpy()
+
+
+class DINOv2Encoder(FEMIEncoder):
+    """DINOv2 with FEMIEncoder's preprocessing (ImageNet mean/std are also DINOv2's).
+    224 is a multiple of DINOv2's 14-px patches; the model interpolates its position
+    embeddings from the 518-px pretraining size. DINOv2's own processor (resize 256,
+    center-crop 224) is not used: it would cut off the crop edges the pipelines
+    differ on, so FEMI and DINOv2 would see different pixels."""
+
+    def __init__(self, model_name: str, device: str = "cuda"):
+        from transformers import Dinov2Model
+
+        self.device = device
+        self.model = Dinov2Model.from_pretrained(model_name).to(device).eval()
+        self.embed_dim = self.model.config.hidden_size
+
+    @torch.no_grad()
+    def get_embeddings(self, batch: torch.Tensor) -> np.ndarray:
         # pooler_output is the layer-normed [CLS] token
-        return self.model(pixel_values=batch).pooler_output.cpu().numpy()
+        return self.model(pixel_values=batch.to(self.device)).pooler_output.cpu().numpy()
 
 
 # ── Saving ────────────────────────────────────────────────────────────────
@@ -164,7 +156,8 @@ def load_label_suffixes(labels_csv: str, label_cols: list[str]) -> dict[str, str
 
 def comparator_label(image: str, suffixes: dict[str, str] | None = None) -> str:
     """Embedding Comparator label: 10080161_0335_110.2_M_0.jpg -> 10080161_0335_110.2_M,
-    plus the image's --labels_csv suffix if given."""
+    plus the image's --labels_csv suffix if given (e.g. |grade=6BB|exp=6|icm=B|te=B).
+    Labels must match across configs: the Comparator pairs objects by position."""
     stem = os.path.splitext(image)[0]
     return stem.rsplit("_", 1)[0] + (suffixes or {}).get(image, "")
 
@@ -239,7 +232,7 @@ def warn_if_labels_differ(output_dir: str, configs: list[str]) -> None:
 # ── Extraction ────────────────────────────────────────────────────────────
 
 def extract(
-    model: DINOv2Encoder | None,
+    model: FEMIEncoder | DINOv2Encoder | None,
     config: str,
     meta: pd.DataFrame,
     output_dir: str,
@@ -251,6 +244,8 @@ def extract(
 ) -> None:
     out_dir = Path(output_dir) / config
 
+    # Reuse what's saved: skip if every --save_format file exists (labels.tsv is
+    # still rewritten, to follow the current --labels_csv), else convert formats.
     if not overwrite:
         if all(p.exists() for p in output_files(out_dir, save_format)):
             log.info(f"[{config}] embeddings already exist in {out_dir} — skipping "
@@ -308,7 +303,7 @@ def load_config_embeddings(output_dir: str, config: str) -> pd.DataFrame:
 
 def compare_configs(output_dir: str, configs: list[str]) -> None:
     """Cosine similarity / L2 distance of the same image across every pair
-    of configs. 1.0 cosine means DINOv2 produced the same embedding."""
+    of configs. 1.0 cosine means the encoder produced the same embedding."""
     if len(configs) < 2:
         log.info("Only one config - nothing to compare.")
         return
@@ -368,7 +363,8 @@ def _image_label(dataset: str, image: str, n_datasets: int) -> str:
     return f"{dataset}/{stem}" if n_datasets > 1 else stem
 
 
-def plot_similarity_summary(pairs: pd.DataFrame, plt, out_path: Path | None = None):
+def plot_similarity_summary(pairs: pd.DataFrame, plt, out_path: Path | None = None,
+                            model_name: str = "FEMI"):
     """Distribution of cosine similarity per config pair. Individual images
     are drawn as dots only when there are few enough to read; otherwise a
     box plot, since thousands of dots just paint over the bars."""
@@ -391,8 +387,8 @@ def plot_similarity_summary(pairs: pd.DataFrame, plt, out_path: Path | None = No
     ax.set_xticks(range(len(order)))
     ax.set_xticklabels(order)
     ax.set_xlabel("Pipeline pair")
-    ax.set_ylabel("Cosine similarity of DINOv2 [CLS] embedding")
-    ax.set_title("Same image, different crop pipeline\n(1.0 = DINOv2 output unchanged)")
+    ax.set_ylabel(f"Cosine similarity of {model_name} [CLS] embedding")
+    ax.set_title(f"Same image, different crop pipeline\n(1.0 = {model_name} output unchanged)")
     fig.tight_layout()
     return _finish(fig, out_path, plt)
 
@@ -400,7 +396,8 @@ def plot_similarity_summary(pairs: pd.DataFrame, plt, out_path: Path | None = No
 HEATMAP_MAX_ROWS = 20
 
 
-def plot_similarity_heatmap(pairs: pd.DataFrame, plt, out_path: Path | None = None):
+def plot_similarity_heatmap(pairs: pd.DataFrame, plt, out_path: Path | None = None,
+                            model_name: str = "FEMI"):
     """Images (rows) x config pairs (columns), colored by cosine similarity.
     With more images than fit on a page, only the least-similar ones are
     shown — a row per image of the full set exceeds matplotlib's size limit."""
@@ -428,7 +425,7 @@ def plot_similarity_heatmap(pairs: pd.DataFrame, plt, out_path: Path | None = No
     ax.set_yticks(range(table.shape[0]))
     ax.set_yticklabels(table.index, fontsize=8)
     ax.set_xlabel("Pipeline pair")
-    title = "Per-image DINOv2 embedding similarity\n(least similar at top)"
+    title = f"Per-image {model_name} embedding similarity\n(least similar at top)"
     if shown_of is not None:
         title += f"\n{len(table)} of {shown_of} images shown"
     ax.set_title(title)
@@ -437,51 +434,7 @@ def plot_similarity_heatmap(pairs: pd.DataFrame, plt, out_path: Path | None = No
     return _finish(fig, out_path, plt)
 
 
-def plot_embedding_pca(output_dir: str, configs: list[str], plt, out_path: Path | None = None):
-    """2D PCA of every config's embeddings. Points for the same image are
-    joined by a gray line, so long lines = crops that moved DINOv2's output."""
-    per_config = {c: load_config_embeddings(output_dir, c) for c in configs}
-    shared = per_config[configs[0]].index
-    for c in configs[1:]:
-        shared = shared.intersection(per_config[c].index)
-    if len(shared) == 0:
-        log.warning("No images shared by every config - skipping PCA plot.")
-        return
-
-    stacked = np.concatenate([np.stack(per_config[c].loc[shared].to_numpy()) for c in configs])
-    centered = stacked - stacked.mean(axis=0)
-    _, s, vt = np.linalg.svd(centered, full_matrices=False)
-    coords = centered @ vt[:2].T
-    explained = (s[:2] ** 2) / np.sum(s ** 2)
-    coords = coords.reshape(len(configs), len(shared), 2)
-
-    # Lines for every image are readable only for small sets. On a large set,
-    # join just the images whose pipelines moved farthest apart.
-    if len(shared) <= 80:
-        line_idx = np.arange(len(shared))
-    else:
-        span = np.linalg.norm(coords.max(axis=0) - coords.min(axis=0), axis=1)
-        line_idx = np.argsort(span)[-40:]
-
-    fig, ax = plt.subplots(figsize=(6.5, 5.5))
-    for j in line_idx:
-        ax.plot(coords[:, j, 0], coords[:, j, 1], color="lightgray", lw=1, zorder=1)
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    point_size = 36 if len(shared) <= 80 else 8
-    for k, c in enumerate(configs):
-        ax.scatter(coords[k, :, 0], coords[k, :, 1], s=point_size, color=colors[k % len(colors)],
-                   label=c, zorder=2, alpha=0.7, edgecolor="none")
-    ax.set_xlabel(f"PC1 ({explained[0]:.0%} of variance)")
-    ax.set_ylabel(f"PC2 ({explained[1]:.0%} of variance)")
-    title = "DINOv2 embeddings by crop pipeline\n(gray line joins the same image"
-    title += ")" if len(shared) <= 80 else ", 40 that moved the most)"
-    ax.set_title(title)
-    ax.legend(title="Pipeline")
-    fig.tight_layout()
-    return _finish(fig, out_path, plt)
-
-
-def plot_comparison(output_dir: str, configs: list[str]) -> None:
+def plot_comparison(output_dir: str, configs: list[str], encoder: str = "femi") -> None:
     pair_path = Path(output_dir) / "pairwise_similarity.csv"
     if len(configs) < 2 or not pair_path.exists():
         return
@@ -495,11 +448,10 @@ def plot_comparison(output_dir: str, configs: list[str]) -> None:
 
     pairs = pd.read_csv(pair_path)
     out = Path(output_dir)
-    plot_similarity_summary(pairs, plt, out / "dino_similarity_summary.png")
-    plot_similarity_heatmap(pairs, plt, out / "dino_similarity_heatmap.png")
-    plot_embedding_pca(output_dir, configs, plt, out / "dino_embedding_pca.png")
-    log.info(f"Plots written to {out}: dino_similarity_summary.png, "
-             "dino_similarity_heatmap.png, dino_embedding_pca.png")
+    names = [f"{encoder}_similarity_summary.png", f"{encoder}_similarity_heatmap.png"]
+    plot_similarity_summary(pairs, plt, out / names[0], ENCODER_NAMES[encoder])
+    plot_similarity_heatmap(pairs, plt, out / names[1], ENCODER_NAMES[encoder])
+    log.info(f"Plots written to {out}: {', '.join(names)}")
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────
@@ -507,19 +459,24 @@ def plot_comparison(output_dir: str, configs: list[str]) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--crops_dir", default=str(DEFAULT_CROPS_DIR),
+        "--crops_dir", default=str(WCM_GRADE_DIR / "crops"),
         help="eval_segmenter.py crops folder: {crops_dir}/{config}/{dataset}/{image}",
     )
     parser.add_argument(
         "--configs", default=None,
         help="Comma-separated subset of configs to run, e.g. A,C (default: every folder in crops_dir)",
     )
+    parser.add_argument("--encoder", choices=sorted(ENCODER_NAMES), default="femi")
     parser.add_argument(
-        "--output_dir", default=str(DEFAULT_OUTPUT_DIR),
-        help="Root directory for embeddings output",
+        "--output_dir", default=None,
+        help="Root directory for embeddings output (default: outputs/wcm2019_grade/{encoder}_embeddings)",
     )
     parser.add_argument(
-        "--model", default=DEFAULT_DINO_MODEL,
+        "--femi_ckpt", default=str(FEMI_CKPT),
+        help="PyTorch FEMI checkpoint folder (Hugging Face ViT-MAE format)",
+    )
+    parser.add_argument(
+        "--dino_model", default=DEFAULT_DINO_MODEL,
         help="Hugging Face DINOv2 model id (facebook/dinov2-{small,base,large,giant}) or a local copy of one",
     )
     parser.add_argument(
@@ -541,11 +498,12 @@ if __name__ == "__main__":
     parser.add_argument("--device",      default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--overwrite",   action="store_true")
     args = parser.parse_args()
+    args.output_dir = args.output_dir or str(WCM_GRADE_DIR / f"{args.encoder}_embeddings")
 
     crops_dir = Path(args.crops_dir)
     if not crops_dir.is_dir():
         sys.exit(f"ERROR: crops directory not found: {crops_dir} "
-                 "(run eval_segmenter.py --mode pipeline --save-crops first)")
+                 "(run segmentation.eval_segmenter --mode crops first)")
 
     wanted = [c.strip() for c in args.configs.split(",")] if args.configs else None
     meta_all = discover_crops(crops_dir, wanted)
@@ -567,8 +525,12 @@ if __name__ == "__main__":
                   if args.overwrite or saved_embeddings_path(Path(args.output_dir) / c) is None]
     model = None
     if to_extract:
-        model = DINOv2Encoder(args.model, device=args.device)
-        log.info(f"Loaded DINOv2 encoder {args.model} ({model.embed_dim}-dim) on {args.device} (inference only)")
+        if args.encoder == "femi":
+            model, source = FEMIEncoder(args.femi_ckpt, device=args.device), args.femi_ckpt
+        else:
+            model, source = DINOv2Encoder(args.dino_model, device=args.device), args.dino_model
+        log.info(f"Loaded {ENCODER_NAMES[args.encoder]} encoder from {source} "
+                 f"({model.embed_dim}-dim) on {args.device} (inference only)")
 
     for config in configs:
         extract(
@@ -586,4 +548,4 @@ if __name__ == "__main__":
     if writes_tsv:
         warn_if_labels_differ(args.output_dir, configs)
     compare_configs(args.output_dir, configs)
-    plot_comparison(args.output_dir, configs)
+    plot_comparison(args.output_dir, configs, args.encoder)

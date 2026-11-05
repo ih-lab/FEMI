@@ -1,3 +1,12 @@
+"""
+Batch preprocessing for FEMI inputs (pipeline config C): brightness-correct,
+segment with SegmenterModelSkip, keep the best contour, square its box, and save
+a 224x224 crop per image. Self-contained on purpose (its own copies of the
+eval_segmenter primitives), so it can be copied out of this repo.
+
+Set images_dir / cropped_images_dir below, then from preprocessing/segmentation/:
+    python preprocessing_images.py
+"""
 import numpy as np
 from PIL import Image
 import os
@@ -13,8 +22,8 @@ def load_image(image_path):
     img = np.array(img)
     return img
 
-weights_dir = 'EmbryoSegmenter/weights_skip/'
-weights_file = weights_dir+'latest.pt'
+weights_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            'EmbryoSegmenter', 'weights_skip', 'latest.pt')
 model_ft = SegmenterModelSkip()
 model_ft.load_state_dict(torch.load(weights_file, map_location='cpu'))
 model_ft.eval()

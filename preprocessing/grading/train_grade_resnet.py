@@ -1,39 +1,16 @@
 """
-train_grade_resnet.py
----------------------
-ResNet-18 baseline for train_grade_probe_FEMI.py: the same pipeline-fair
-experiment, with an ImageNet-pretrained ResNet-18 fine-tuned end to end on each
-pipeline config's own Scope2022 crops instead of a probe on frozen FEMI features.
+ResNet-18 baseline for train_grade_probe_FEMI: the same pipeline-fair experiment
+(same patient folds, validation patients, truth and report), but with an
+ImageNet-pretrained ResNet-18 fine-tuned end to end on each config's own
+Scope2022 crops instead of a probe on frozen FEMI features.
 
-Same as the FEMI probe: the patient folds (patient_folds, same --seed), the
-validation patients of each fold (validation_mask), the truth, and the
-evaluation (infer_grade_FEMI.report_comparison). Every config also gets the same
-initialization, batch order, augmentation and hyperparameters, so only the
-crops differ. Grades: ICM, TE and BS (--models).
+Writes folds.csv, training_log.csv, preds/{dataset}__{model}__{config}.csv (cached;
+--overwrite retrains) and the scope2022/, wcm2019/ reports to {output_dir}.
+--gpus 0,1,3 runs one worker per GPU, with the configs dealt round-robin.
 
-Model: ResNet-18 (torchvision, IMAGENET1K_V1), last layer -> 1 logit, BCE loss,
-AdamW, fp16 autocast, random flips / transposes (the 8 rotations and
-reflections of a square crop). Each fold trains on its training patients minus
-the validation ones and keeps the epoch with the lowest validation loss (early
-stopping; unlike the probe there is no refit on all training patients).
-Images are 224x224 crops normalized with ImageNet mean / std, kept on the GPU.
-
-Multi-GPU: --gpus 0,1,3 runs one worker process per GPU, with the configs dealt
-round-robin; each worker trains its configs' folds one after another.
-
-Run from preprocessing/ with the FEMI environment (needs torchvision), after
-train_grade_probe_FEMI.py's prerequisites:
-    python train_grade_resnet.py --gpus 0,1,3
-    python train_grade_resnet.py --gpus 0 --configs A,C --models bs,te
-
-Outputs in {output_dir}:
-    folds.csv                       embryo_id, patient_id, fold (Scope2022)
-    training_log.csv                per model, config, fold: best epoch, val loss / AUC
-    preds/{dataset}__{model}__{config}.csv   per-image probabilities (reused on rerun;
-                                    --overwrite to retrain)
-    worker_gpu{N}.log               worker output with several --gpus
-    scope2022/, wcm2019/            infer_grade_FEMI.py's comparison: predictions.csv,
-                                    disagreements.csv, summary.csv, per_config.csv, plots
+Run from preprocessing/ (needs torchvision), after train_grade_probe_FEMI's prerequisites:
+    python -m grading.train_grade_resnet --gpus 0,1,3
+    python -m grading.train_grade_resnet --gpus 0 --configs A,C --models bs,te
 """
 
 from __future__ import annotations
@@ -51,13 +28,12 @@ import pandas as pd
 import torch
 from PIL import Image
 
-from extract_embedding_FEMI import discover_crops
-from infer_grade_FEMI import GRADE_LABELS, load_truth, report_comparison
-from train_grade_probe_FEMI import (DATASETS, TRAIN_DATASET, labeled_rows, patient_folds,
-                                    validation_mask)
+from config import OUTPUTS_DIR, PREPROCESSING_DIR
+from embeddings.extract_embedding import discover_crops
+from grading.infer_grade_FEMI import GRADE_LABELS, load_truth, report_comparison
+from grading.train_grade_probe_FEMI import (DATASETS, TRAIN_DATASET, labeled_rows, patient_folds,
+                                            validation_mask)
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "grade_resnet_output"
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -84,6 +60,7 @@ def to_input(batch: torch.Tensor, augment: bool, generator: torch.Generator | No
     """uint8 batch -> normalized float, randomly flipped / transposed if `augment`."""
     x = batch.float().div_(255)
     if augment:
+        # Two flips and a transpose cover all 8 rotations / reflections of a square crop.
         n = x.shape[0]
         flips = torch.rand(3, n, generator=generator).to(x.device) < 0.5
         x = torch.where(flips[0, :, None, None, None], x.flip(3), x)
@@ -118,7 +95,8 @@ def predict(model: torch.nn.Module, images: torch.Tensor, batch_size: int) -> np
 def train_fold(images: torch.Tensor, y: np.ndarray, train: np.ndarray, val: np.ndarray,
                seed: int, args, device: torch.device):
     """Fine-tune a fresh ResNet-18 on images[train]; keep the epoch with the lowest
-    validation loss. Returns (model, best epoch, val loss, val AUC)."""
+    validation loss (unlike the probe, no refit on train + val afterwards).
+    Returns (model, best epoch, val loss, val AUC)."""
     from sklearn.metrics import log_loss, roc_auc_score
 
     torch.manual_seed(seed)
@@ -230,7 +208,7 @@ if __name__ == "__main__":
                         help="Comma-separated subset of configs, e.g. A,C (default: every config folder)")
     parser.add_argument("--models", default="icm,te,bs",
                         help=f"Comma-separated grades to train, from {list(GRADE_LABELS)} (default: %(default)s)")
-    parser.add_argument("--output_dir", default=str(DEFAULT_OUTPUT_DIR))
+    parser.add_argument("--output_dir", default=str(OUTPUTS_DIR / "grade_resnet"))
     parser.add_argument("--gpus", default="0",
                         help="Comma-separated GPU ids; several run one worker per GPU (default: %(default)s)")
     parser.add_argument("--n_folds", type=int, default=5, help="Patient folds; each trains on the rest")
@@ -287,7 +265,7 @@ if __name__ == "__main__":
             assigned = todo[i::len(gpus)]
             if not assigned:
                 continue
-            cmd = [sys.executable, str(Path(__file__).resolve()), "--worker",
+            cmd = [sys.executable, "-m", "grading.train_grade_resnet", "--worker",
                    "--configs", ",".join(assigned), "--models", ",".join(models),
                    "--output_dir", str(out), "--n_folds", str(args.n_folds), "--seed", str(args.seed),
                    "--max_epochs", str(args.max_epochs), "--patience", str(args.patience),
@@ -296,6 +274,7 @@ if __name__ == "__main__":
             log_file = open(out / f"worker_gpu{gpu}.log", "w")
             log.info(f"GPU {gpu}: configs {assigned} (log: {log_file.name})")
             workers.append((gpu, subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT,
+                                                  cwd=PREPROCESSING_DIR,
                                                   env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu}),
                             log_file))
         failed = []

@@ -1,28 +1,13 @@
 """
-run_segmenter_inspect.py
+Run the config C segmentation pipeline on a few images and save every step
+for visual inspection: <stem>_2_brightness_adjusted.png (what the model sees),
+_3_raw_mask.png, _4_bbox_overlay.png (box red, squared box green) and
+_6_cropped_224_fixed.png, plus printed crop diagnostics. Images that trip a
+--review-on flag are also copied to <output-dir>/needs_review/.
 
-Run only the embryo segmenter on a few images and save every intermediate
-step for visual inspection. Uses the config C pipeline (brightness first,
-select_best_contour, squarify crop) with primitives from eval_segmenter.py.
-Needs only torch, numpy, pillow, and opencv.
-
-Per image, saved to --output-dir:
-  <stem>_2_brightness_adjusted.png  what the model sees
-  <stem>_3_raw_mask.png             thresholded mask before contour selection
-  <stem>_4_bbox_overlay.png         final box (red) and squared box (green)
-  <stem>_6_cropped_224_fixed.png    the squared 224x224 crop
-
-Printed diagnostics: full-image fallback, crop area fraction (flagged as a
-possible dish/vignette false positive above the threshold), border touch,
-bbox aspect ratio (flagged if a direct resize would visibly distort), and
-the chosen contour's circularity (informational only).
-
-Images that trip a --review-on criterion get their outputs copied to
-<output-dir>/needs_review/ along with needs_review.csv.
-
-Usage:
-    python run_segmenter_inspect.py path/to/image1.png path/to/image2.jpg
-    python run_segmenter_inspect.py --input-dir path/to/raw_images --output-dir out/
+Run from preprocessing/:
+    python -m segmentation.run_segmenter_inspect path/to/image1.png path/to/image2.jpg
+    python -m segmentation.run_segmenter_inspect --input-dir path/to/raw_images
 """
 
 import argparse
@@ -35,7 +20,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from eval_segmenter import (
+from config import OUTPUTS_DIR
+from segmentation.eval_segmenter import (
     DEFAULT_SKIP_WEIGHTS,
     automatic_brightness_and_contrast,
     calculate_circularity,
@@ -47,7 +33,7 @@ from eval_segmenter import (
     select_best_contour,
     squarify_bbox,
 )
-from train_segmenter import IMAGE_EXTS
+from segmentation.train_segmenter import IMAGE_EXTS
 
 # --review-on choice -> the diagnostics key that triggers it.
 REVIEW_CRITERIA = {
@@ -92,6 +78,7 @@ def process_one_image(model, img_path, output_dir, max_area_frac=0.9, border_mar
         final_mask = np.ones_like(final_mask)
         selected_contour = None
 
+    # Informational only: config C picks the contour by area and position, not shape.
     diagnostics["selected_contour_circularity"] = (
         round(float(calculate_circularity(selected_contour)), 3) if selected_contour is not None else None
     )
@@ -178,8 +165,8 @@ def main():
     parser.add_argument("images", nargs="*", help="Image file paths.")
     parser.add_argument("--input-dir", default=None,
                         help="Also process every image in this directory.")
-    parser.add_argument("--output-dir", default="segmenter_inspection_output",
-                        help="Output directory (default: segmenter_inspection_output).")
+    parser.add_argument("--output-dir", default=str(OUTPUTS_DIR / "segmenter_inspection"),
+                        help="Output directory (default: %(default)s).")
     parser.add_argument("--weights", default=DEFAULT_SKIP_WEIGHTS,
                         help="Segmenter checkpoint (default: weights_skip/latest.pt).")
     parser.add_argument("--max-area-frac", type=float, default=0.9,
@@ -233,7 +220,7 @@ def main():
         n_border_flag = sum(1 for d in all_diagnostics if d.get("touches_border"))
         n_full_fallback = sum(1 for d in all_diagnostics if d.get("fallback_full_image_triggered"))
         n_distorted = sum(1 for d in all_diagnostics if d.get("likely_visible_distortion_in_prod_output"))
-        print(f"\nSummary across {n} image(s) (see SEGMENTER_ACCURACY_ROADMAP.md for context):")
+        print(f"\nSummary across {n} image(s) :")
         print(f"  - Possible dish/vignette false-positive (crop area > "
               f"{args.background_area_flag_threshold * 100:.0f}% of frame, likely faulty detection): {n_bg_flag}")
         print(f"  - Bounding box touches image border (possible under-recall or clipped source): {n_border_flag}")

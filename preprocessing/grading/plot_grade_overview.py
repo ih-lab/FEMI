@@ -1,19 +1,12 @@
 """
-plot_grade_overview.py
-----------------------
-One figure comparing the crop pipelines across every grade model: the original
-FEMI downstream models (infer_grade_FEMI.py), the FEMI probe
-(train_grade_probe_FEMI.py) and the ResNet-18 baseline (train_grade_resnet.py),
-on held-out Scope2022 and on WCM 2019. Reads the per_config.csv / summary.csv
-those scripts wrote; each panel is the same as in their grade_accuracy.png.
+One figure comparing the crop pipelines' grade accuracy across every model
+(original FEMI, FEMI probe, ResNet-18) and grade, on Scope2022 and WCM 2019.
 
-Run from preprocessing/ with the FEMI environment, after the three scripts:
-    python plot_grade_overview.py
+Reads the per_config.csv / summary.csv of each grade report (the same panels as
+their grade_accuracy.png) and writes grade_accuracy_overview.png / .csv.
 
-Outputs in {output_dir}:
-    grade_accuracy_overview.png   rows = model, columns = grade, one block per dataset
-    grade_accuracy_overview.csv   accuracy with 95% CI per dataset, model, grade and
-                                  pipeline, and each panel's verdict
+Run from preprocessing/ after the three grading scripts:
+    python -m grading.plot_grade_overview
 """
 
 from __future__ import annotations
@@ -24,26 +17,21 @@ from pathlib import Path
 
 import pandas as pd
 
-from infer_grade_FEMI import (GRADE_LABELS, INK, INK_MUTED, SURFACE, accuracy_span,
-                              accuracy_verdict, draw_accuracy_panel)
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "grade_overview_output"
+from config import OUTPUTS_DIR
+from grading.infer_grade_FEMI import GRADE_LABELS, accuracy_span, accuracy_verdict, draw_accuracy_panel
+from grading.plot_grade_errors import MODEL_NAMES, REPORTS
+from plot_style import INK, INK_MUTED, SURFACE
 
 # dataset -> (block title, note, [(model label, report folder)])
 SOURCES = {
     "scope2022": ("Scope2022",
                   "Probe and ResNet-18: out-of-fold predictions for held-out patients. "
                   "Original models: external data.",
-                  [("Original FEMI", SCRIPT_DIR / "scope2022_grade_output" / "femi_grade_predictions"),
-                   ("FEMI probe", SCRIPT_DIR / "grade_probe_output" / "scope2022"),
-                   ("ResNet-18", SCRIPT_DIR / "grade_resnet_output" / "scope2022")]),
+                  [(name, REPORTS[m, "scope2022"]) for m, name in MODEL_NAMES.items()]),
     "wcm2019":   ("WCM 2019",
                   "External for the probe and ResNet-18. Many embryos were likely in the "
                   "original models' training data.",
-                  [("Original FEMI", SCRIPT_DIR / "segmenter_grade_output" / "femi_grade_predictions"),
-                   ("FEMI probe", SCRIPT_DIR / "grade_probe_output" / "wcm2019"),
-                   ("ResNet-18", SCRIPT_DIR / "grade_resnet_output" / "wcm2019")]),
+                  [(name, REPORTS[m, "wcm2019"]) for m, name in MODEL_NAMES.items()]),
 }
 GRADE_NAMES = {"icm": "ICM", "te": "TE", "bs": "BS"}
 
@@ -125,7 +113,7 @@ def plot_overview(reports: dict, out_path: Path, plt) -> pd.DataFrame:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output_dir", default=str(DEFAULT_OUTPUT_DIR))
+    parser.add_argument("--output_dir", default=str(OUTPUTS_DIR / "grade_overview"))
     args = parser.parse_args()
 
     import matplotlib

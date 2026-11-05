@@ -1,36 +1,17 @@
 """
-train_grade_probe_FEMI.py
--------------------------
-Pipeline-fair version of infer_grade_FEMI.py: instead of the downstream ICM / BS
-models (trained on pipeline-A-style crops), trains a separate linear probe for
-each pipeline config and grade (ICM, TE, BS) on that config's own Scope2022
-crops, then compares the configs on held-out Scope2022 embryos and on the WCM
-2019 embryos.
+Pipeline-fair FEMI grade probes: one linear probe per crop pipeline config and
+grade (ICM, TE, BS), each trained on that config's own Scope2022 crops.
 
-Model: the pretrained FEMI encoder, frozen, pooled like the downstream heads in
-pytorch-downstream-prediction-models.py (mean of the patch tokens), then
-StandardScaler + L2 logistic regression. Every config gets the same encoder,
-folds, validation patients, C grid and seed, so only the crops differ.
+The FEMI encoder is frozen and shared, and every config gets the same folds and
+hyperparameter search, so only the crops differ. Configs are compared on held-out
+Scope2022 embryos (out-of-fold) and on the WCM 2019 embryos (external), with
+infer_grade_FEMI's report (predictions.csv, summary.csv, per_config.csv, plots)
+in {output_dir}/scope2022/ and wcm2019/, plus folds.csv and model_selection.csv.
 
-Splits: Scope2022 patients are split into --n_folds folds (embryos of one
-patient never straddle train and test), identical for every config and model.
-For each fold, the probe trains on the other folds (80% with 5 folds), picks C
-on a held-out 1/8 of those training patients (log loss), refits, and predicts
-the fold. Every Scope2022 embryo thus gets one out-of-fold prediction. WCM 2019
-predictions average the --n_folds fold probes.
-
-Run from preprocessing/ with the FEMI environment (after build_scope_grade_frames.py
-and eval_segmenter.py --mode crops for both datasets):
-    python train_grade_probe_FEMI.py
-    python train_grade_probe_FEMI.py --configs A,C --models bs,te
-
-Outputs:
-    {dataset crops parent}/femi_patchmean_embeddings/{config}/   cached embeddings
-                                                   (index.csv, embeddings.npy)
-    {output_dir}/folds.csv              embryo_id, patient_id, fold (Scope2022)
-    {output_dir}/model_selection.csv    per model, config, fold: chosen C, val log loss / AUC
-    {output_dir}/scope2022/, wcm2019/   infer_grade_FEMI.py's comparison: predictions.csv,
-                                        disagreements.csv, summary.csv, per_config.csv, plots
+Run from preprocessing/ after frames.build_scope_grade_frames and
+segmentation.eval_segmenter --mode crops for both datasets:
+    python -m grading.train_grade_probe_FEMI
+    python -m grading.train_grade_probe_FEMI --configs A,C --models bs,te
 """
 
 from __future__ import annotations
@@ -44,25 +25,21 @@ import numpy as np
 import pandas as pd
 import torch
 
-from config import ANNOTATION_FILE
-from extract_embedding_FEMI import (FEMIEncoder, discover_crops, extract,
-                                    load_config_embeddings, saved_embeddings_path)
-from infer_grade_FEMI import GRADE_LABELS, load_truth, report_comparison
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "grade_probe_output"
-DEFAULT_FEMI_CKPT = SCRIPT_DIR.parent / "torch_model_maskRatio075_18mill"
-SCOPE_ANNOTATION = "/workdir/sur4002/IVF/Data/annotations/Scope2022_Ploidy_Grades.csv"
+from config import (ANNOTATION_FILE, FEMI_CKPT, OUTPUTS_DIR, SCOPE_ANNOTATION_FILE,
+                    SCOPE_GRADE_DIR, WCM_GRADE_DIR)
+from embeddings.extract_embedding import (FEMIEncoder, discover_crops, extract,
+                                               load_config_embeddings, saved_embeddings_path)
+from grading.infer_grade_FEMI import GRADE_LABELS, load_truth, report_comparison
 
 # Training / held-out dataset and external dataset, with load_truth() arguments
 # and the subtitle of their accuracy plot.
 TRAIN_DATASET = "scope2022"
 DATASETS = {
-    "scope2022": {"crops_dir": SCRIPT_DIR / "scope2022_grade_output" / "crops",
-                  "annotation_file": SCOPE_ANNOTATION, "id_col": "Subject No",
+    "scope2022": {"crops_dir": SCOPE_GRADE_DIR / "crops",
+                  "annotation_file": SCOPE_ANNOTATION_FILE, "id_col": "Subject No",
                   "grade_col": "GRADE_D5", "day_col": "CRYO_DAY", "missing_day": "none",
                   "title": "held-out Scope2022 (out-of-fold)"},
-    "wcm2019":   {"crops_dir": SCRIPT_DIR / "segmenter_grade_output" / "crops",
+    "wcm2019":   {"crops_dir": WCM_GRADE_DIR / "crops",
                   "annotation_file": ANNOTATION_FILE, "id_col": "SUBJECT_NO",
                   "grade_col": "GRADE", "day_col": "CRYO", "missing_day": "day5",
                   "title": "WCM 2019 (external)"},
@@ -76,7 +53,8 @@ log = logging.getLogger(__name__)
 # ── Embeddings ────────────────────────────────────────────────────────────
 
 class FEMIPatchMeanEncoder(FEMIEncoder):
-    """FEMIEncoder pooled like the downstream heads: mean of the patch tokens, not [CLS]."""
+    """FEMIEncoder pooled like the downstream heads in pytorch-downstream-prediction-models.py:
+    mean of the patch tokens, not [CLS]."""
 
     @torch.no_grad()
     def get_embeddings(self, batch: torch.Tensor) -> np.ndarray:
@@ -122,7 +100,8 @@ def labeled_rows(keys: pd.MultiIndex, truth: pd.DataFrame, model: str) -> pd.Dat
 # ── Splits and probe ──────────────────────────────────────────────────────
 
 def patient_folds(embryo_ids: pd.Series, annotation_file: str, n_folds: int, seed: int) -> pd.DataFrame:
-    """embryo_id, patient_id, fold: patients shuffled and dealt round-robin into folds."""
+    """embryo_id, patient_id, fold: patients shuffled and dealt round-robin into folds,
+    so embryos of one patient never straddle train and test."""
     patients = pd.read_csv(annotation_file, usecols=[PATIENT_COL, DATASETS[TRAIN_DATASET]["id_col"]],
                            dtype=str).set_index(DATASETS[TRAIN_DATASET]["id_col"])[PATIENT_COL]
     folds = pd.DataFrame({"embryo_id": sorted(set(embryo_ids))})
@@ -174,8 +153,8 @@ if __name__ == "__main__":
                         help="Comma-separated subset of configs, e.g. A,C (default: every config folder)")
     parser.add_argument("--models", default="icm,te,bs",
                         help=f"Comma-separated grades to train, from {list(GRADE_LABELS)} (default: %(default)s)")
-    parser.add_argument("--output_dir", default=str(DEFAULT_OUTPUT_DIR))
-    parser.add_argument("--femi_ckpt", default=str(DEFAULT_FEMI_CKPT),
+    parser.add_argument("--output_dir", default=str(OUTPUTS_DIR / "grade_probe"))
+    parser.add_argument("--femi_ckpt", default=str(FEMI_CKPT),
                         help="PyTorch FEMI checkpoint folder (Hugging Face ViT-MAE format)")
     parser.add_argument("--n_folds", type=int, default=5, help="Patient folds; each trains on the rest")
     parser.add_argument("--seed", type=int, default=42)
@@ -231,6 +210,8 @@ if __name__ == "__main__":
             ext = {name: embeddings[name][config] for name in DATASETS if name != TRAIN_DATASET}
             oof = np.full(len(rows), np.nan)
             ext_probs = {name: [] for name in ext}
+            # Each fold's probe predicts its own Scope2022 fold (one out-of-fold
+            # prediction per embryo); WCM 2019 gets the mean of the fold probes.
             for k in range(args.n_folds):
                 test = rows["fold"].to_numpy() == k
                 probe, C, val_loss, val_auc = fit_probe(X[~test], y[~test], groups[~test], args.seed + k)

@@ -1,14 +1,10 @@
 """
-labelme_json_to_mask.py
+Convert Labelme annotation JSON files into single-channel PNG masks (embryo = 255,
+background = 0) at the annotated image's original size, named <stem>_mask.png.
 
-Convert Labelme annotation JSON files into single-channel PNG masks
-(embryo = 255, background = 0) at the annotated image's original size.
-train_segmenter.py and eval_segmenter.py resize masks with their images.
-Needs only Pillow.
-
-Usage:
-    python labelme_json_to_mask.py path/to/one.json [more.json ...]
-    python labelme_json_to_mask.py --input-dir path/to/jsons --output-dir path/to/masks
+Run from preprocessing/:
+    python -m segmentation.labelme_json_to_mask path/to/one.json [more.json ...]
+    python -m segmentation.labelme_json_to_mask --input-dir path/to/jsons --output-dir path/to/masks
 """
 
 import argparse

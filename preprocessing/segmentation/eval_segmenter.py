@@ -1,65 +1,22 @@
 """
-eval_segmenter.py
+Benchmarks the embryo segmenter (SegmenterModel, SegmenterModelSkip) and the crop
+pipelines built on it (configs A, B, C in CONFIG_TYPES).
 
-Benchmarks the embryo segmenter (`SegmenterModel` and `SegmenterModelSkip`).
+Modes (--mode):
+  model     raw mask quality per checkpoint: Dice, IoU, HD95, threshold sweep, calibration
+  pipeline  each config end to end against labeled masks (raw mask, mask after contour
+            selection, crop box), plus failure rates, latency and model size
+  crops     run configs on unlabeled frames; save the crops and crop_manifest.csv
 
-Modes:
-  model (default)  raw network mask quality per checkpoint: Dice, IoU,
-                   HD/HD95, a threshold sweep, and pixel calibration (ECE, Brier).
-  pipeline         end-to-end comparison of the configs in CONFIG_TYPES
-                   (model + contour selection + crop) against labeled masks.
-                   Tier 1 = raw mask, Tier 2 = mask after contour selection,
-                   Tier 3 = crop box vs. ground truth; plus failure rates,
-                   latency, and model size.
-  crops            run configs on unlabeled images and save only the crops
-                   plus a diagnostics manifest.
+CSVs and plots go to --output-dir (default outputs/segmenter_{eval,pipeline_eval,crops}).
+Images and masks are resized to 224x224, so pixel metrics are in 224x224 units.
 
-Configs:
-  A  previous production pipeline: circularity>0.7 contour union,
-     brightness retry only if empty, direct (warp) crop; production weights.
-  B  new pipeline (select_best_contour, brightness first, squarify crop);
-     production weights.
-  C  same as B with SegmenterModelSkip weights; this is what
-     preprocessing_images.py runs.
-
-The pipeline primitives live in this file and are imported by
-run_segmenter_inspect.py. preprocessing_images.py keeps its own copies so it
-runs on its own.
-
-All images and masks are resized to 224x224, so pixel metrics are in
-224x224 units.
-
-Default pipeline sources (each reported separately):
-  old_train   mask/psd + mask/Embryo                  (original paper data)
-  old_valid   mask_valid/psd + mask_valid/Embryo
-  new_labels  new_labels/raw_images + new_labels/masks (Labelme, "_mask.png")
-  new_valid   new_valid/raw_images + new_valid/mask_valid
-Checkpoints trained on a source score optimistically on it; new_valid is
-the fairest comparison (one of its images, 42256795_0397_133.9_B_0, is
-also in old_train).
-
-Usage (from preprocessing/):
-    python eval_segmenter.py
-    python eval_segmenter.py \\
-        --weights EmbryoSegmenter/weights/epoch_102_loss_0.098710.pt --weights-name production \\
-        --weights EmbryoSegmenter/weights_skip/latest.pt --weights-name skip_connections
-    python eval_segmenter.py --mode pipeline --configs A,B,C
-    python eval_segmenter.py --mode pipeline --configs A,B,C \\
-        --images-dir new_valid/raw_images --masks-dir new_valid/mask_valid \\
-        --mask-suffix _mask --mask-ext .png --save-crops
-    python eval_segmenter.py --mode crops --configs A,C \\
-        --images-dir ../extracted_110-111h_focal0
-
-Outputs (in --output-dir):
-  model:    per_image_metrics.csv, threshold_sweep.csv, calibration_bins.csv,
-            summary.csv, and threshold_sweep/calibration/benchmark_dice_iou/
-            per_image_dice_iou .png
-  pipeline: pipeline_per_image_metrics.csv, pipeline_summary.csv,
-            pipeline_resources.csv, matching .png plots, and with
-            --save-crops, crops/<config>/<dataset>/
-  crops:    crops/<config>/<dataset>/ and crop_manifest.csv
-
-Plots are skipped (CSVs still written) if matplotlib isn't installed.
+Run from preprocessing/:
+    python -m segmentation.eval_segmenter
+    python -m segmentation.eval_segmenter --mode pipeline --configs A,B,C --save-crops
+    python -m segmentation.eval_segmenter --mode crops --configs A,B,C \\
+        --images-dir outputs/wcm2019_grade/uncropped_224/grade_hour_focal0 \\
+        --output-dir outputs/wcm2019_grade
 """
 
 import argparse
@@ -74,22 +31,26 @@ import numpy as np
 import torch
 from PIL import Image
 
-from EmbryoSegmenter.SegmenterModel import SegmenterModel, SegmenterModelSkip
-from train_segmenter import IMAGE_EXTS, _expand_per_pair, discover_pairs
+from config import DATA_DIR, OUTPUTS_DIR, SEGMENTER_DIR
+from segmentation.EmbryoSegmenter.SegmenterModel import SegmenterModel, SegmenterModelSkip
+from segmentation.train_segmenter import IMAGE_EXTS, _expand_per_pair, discover_pairs
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_IMAGES_DIR = os.path.join(SCRIPT_DIR, "new_labels", "raw_images")
-DEFAULT_MASKS_DIR = os.path.join(SCRIPT_DIR, "new_labels", "masks")
-DEFAULT_WEIGHTS = os.path.join(SCRIPT_DIR, "EmbryoSegmenter", "weights", "epoch_102_loss_0.098710.pt")
-DEFAULT_SKIP_WEIGHTS = os.path.join(SCRIPT_DIR, "EmbryoSegmenter", "weights_skip", "latest.pt")
+DEFAULT_IMAGES_DIR = str(DATA_DIR / "new_labels" / "raw_images")
+DEFAULT_MASKS_DIR = str(DATA_DIR / "new_labels" / "masks")
+DEFAULT_WEIGHTS = str(SEGMENTER_DIR / "weights" / "epoch_102_loss_0.098710.pt")
+DEFAULT_SKIP_WEIGHTS = str(SEGMENTER_DIR / "weights_skip" / "latest.pt")
 
-# --mode pipeline's default sources: (name, images_dir, masks_dir, mask_suffix, mask_ext).
+# --mode pipeline's default sources, each reported separately:
+# (name, images_dir, masks_dir, mask_suffix, mask_ext). old_* is the original
+# paper data, new_* the Labelme labels. Checkpoints score optimistically on the
+# sources they were trained on; new_valid is the fairest comparison (one of its
+# images, 42256795_0397_133.9_B_0, is also in old_train).
 DEFAULT_PIPELINE_SOURCES = [
-    ("old_train", os.path.join(SCRIPT_DIR, "mask", "psd"), os.path.join(SCRIPT_DIR, "mask", "Embryo"), "", ".jpg"),
-    ("old_valid", os.path.join(SCRIPT_DIR, "mask_valid", "psd"), os.path.join(SCRIPT_DIR, "mask_valid", "Embryo"), "", ".jpg"),
+    ("old_train", str(DATA_DIR / "mask" / "psd"), str(DATA_DIR / "mask" / "Embryo"), "", ".jpg"),
+    ("old_valid", str(DATA_DIR / "mask_valid" / "psd"), str(DATA_DIR / "mask_valid" / "Embryo"), "", ".jpg"),
     ("new_labels", DEFAULT_IMAGES_DIR, DEFAULT_MASKS_DIR, "_mask", ".png"),
-    ("new_valid", os.path.join(SCRIPT_DIR, "new_valid", "raw_images"),
-     os.path.join(SCRIPT_DIR, "new_valid", "mask_valid"), "_mask", ".png"),
+    ("new_valid", str(DATA_DIR / "new_valid" / "raw_images"),
+     str(DATA_DIR / "new_valid" / "mask_valid"), "_mask", ".png"),
 ]
 
 # Pipeline configs, run by `run_pipeline_config()`. Add an entry to add a config.
@@ -163,7 +124,7 @@ def load_image(image_path, size=(224, 224)):
 def segment_image(model, frame):
     """One forward pass, thresholded at 0.5. Returns the 0.0/1.0 float mask."""
     frame = frame / 255.0
-    if len(frame.shape) > 2:
+    if len(frame.shape) > 2:   # grayscale model: keep one channel of an RGB frame
         frame = frame[:, :, 0]
     select_frames = frame[None, None, ...]
     select_frames = np.array(select_frames)
@@ -203,6 +164,7 @@ def automatic_brightness_and_contrast(image, clip_hist_percent=10):
         for index in range(1, hist_size):
             accumulator.append(accumulator[index - 1] + float(hist[index]))
 
+    # Pixel count to clip, split evenly between the dark and the light end.
     maximum = accumulator[-1]
     clip_hist_percent *= (maximum / 100.0)
     clip_hist_percent /= 2.0
@@ -256,6 +218,7 @@ def select_best_contour(mask, max_area_frac=0.9, border_margin=2, min_area_frac=
     if not all_candidates:
         return (final_mask / 255.0).astype(float), None
 
+    # 1. Drop noise specks.
     min_area = min_area_frac * frame_area
     candidates = [cnt for cnt in all_candidates if cv2.contourArea(cnt) >= min_area]
     if not candidates:
@@ -273,12 +236,14 @@ def select_best_contour(mask, max_area_frac=0.9, border_margin=2, min_area_frac=
             return x + bw / 2.0, y + bh / 2.0
         return m["m10"] / m["m00"], m["m01"] / m["m00"]
 
+    # 2. Prefer contours that look like an embryo, not the dish rim or vignette.
     preferred = [
         cnt for cnt in candidates
         if not touches_border(cnt) and cv2.contourArea(cnt) <= max_area_frac * frame_area
     ]
     pool = preferred if preferred else candidates
 
+    # 3. Largest wins; among equal areas, the one closest to the center.
     def score(cnt):
         area = cv2.contourArea(cnt)
         ccx, ccy = centroid(cnt)
@@ -1480,6 +1445,8 @@ def read_pipeline_outputs(output_dir):
 
 
 def run_pipeline_mode(args):
+    """Every config on every labeled image: per-image metrics, per-config and
+    per-source summaries, resource usage, and the pipeline_*.png plots."""
     if args.images_dir:
         n_pairs = len(args.images_dir)
         if not args.masks_dir or len(args.masks_dir) != n_pairs:
@@ -1512,6 +1479,7 @@ def run_pipeline_mode(args):
         print(f"  {c}: {CONFIG_TYPES[c]['description']}")
     print()
 
+    # Untimed runs first, so one-off startup costs don't land in the first image's latency.
     if args.timing_warmup > 0 and pairs:
         _, _, warmup_path, _ = pairs[0]
         warmup_img = load_image(warmup_path)
@@ -1547,6 +1515,7 @@ def run_pipeline_mode(args):
 
     dataset_names_used = sorted({r["dataset"] for r in per_image_rows})
 
+    # Per config: one row over every source ("ALL"), then one row per source.
     summary_rows = []
     for config in configs_to_run:
         combined_rows = [r for r in per_image_rows if r["config"] == config]
@@ -1773,8 +1742,8 @@ def build_arg_parser():
     shared.add_argument("--hd-percentile", type=float, default=95.0,
                         help="Percentile for the hd95 metric (default: 95; 100 = max Hausdorff).")
     shared.add_argument("--output-dir", default=None,
-                        help="Output directory (default: segmenter_eval_output, "
-                             "segmenter_pipeline_eval_output, or segmenter_crops_output).")
+                        help="Output directory (default: outputs/segmenter_eval, "
+                             "outputs/segmenter_pipeline_eval, or outputs/segmenter_crops).")
     shared.add_argument("--device", default=None,
                         help="cuda/cpu for --mode model (default: auto). Pipeline modes run on CPU.")
 
@@ -1791,9 +1760,9 @@ def main():
         pass
 
     if args.output_dir is None:
-        args.output_dir = {"model": "segmenter_eval_output",
-                           "pipeline": "segmenter_pipeline_eval_output",
-                           "crops": "segmenter_crops_output"}[args.mode]
+        args.output_dir = str(OUTPUTS_DIR / {"model": "segmenter_eval",
+                                             "pipeline": "segmenter_pipeline_eval",
+                                             "crops": "segmenter_crops"}[args.mode])
 
     if args.mode == "model":
         run_model_mode(args)

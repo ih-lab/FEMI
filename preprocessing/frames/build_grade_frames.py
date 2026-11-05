@@ -1,41 +1,16 @@
 """
-build_grade_frames.py
----------------------
-For every embryo graded in ANNOTATION_FILE, picks the time-lapse frame
-closest to its GRADE_HOURS and labels it with the grade, so embedding spaces
-can be checked for whether embryos of the same grade are neighbors.
+Grade-hour frames for the Weill 2019 embryos: for every embryo graded in
+ANNOTATION_FILE, picks the time-lapse frame closest to its GRADE_HOURS and labels
+it with the grade.
 
-Frames come from DATA_ROOT (focal depth FOCAL_DEPTH_FILTER). An embryo with
-no DATA_ROOT folder falls back to its single ~110 h frame in FALLBACK_ROOT.
-Embryos graded after their recording ended keep their closest (last) frame
-and are marked timing=late.
+Writes {output_dir}/uncropped_224/{dataset}/ (the frames at 224x224) and
+grade_labels.csv (one row per frame).
 
-Run from preprocessing/ with the FEMI environment (needs openpyxl):
-    python build_grade_frames.py
-    python build_grade_frames.py --late_gap 1 --output_dir segmenter_grade_output
-
-Outputs in {output_dir}:
-    uncropped_224/{dataset}/{image}  the chosen frames resized to 224x224
-    grade_labels.csv                 one row per frame
-
-Then crop them with eval_segmenter.py:
-    python eval_segmenter.py --mode crops --configs A,B,C \\
-        --images-dir {output_dir}/uncropped_224/{dataset} --output-dir {output_dir}
-
-grade_labels.csv columns:
-    image        - str, frame filename (key for --labels_csv in extract_embedding_*.py)
-    embryo_id    - str
-    frame_hpi    - float, time of the chosen frame
-    grade_hours  - float, GRADE_HOURS
-    gap_h        - float, |frame_hpi - grade_hours|
-    timing       - on_time, or late if gap_h > --late_gap
-    source       - WCM_ES or fallback
-    grade        - str, GRADE as written (e.g. 2-3BB-, 1B-B-/C, CAV M)
-    exp          - expansion (1-6, 2-3, ...), or the grade itself for
-                   non-blastocysts (MOR, CAVM, ...)
-    icm, te      - inner cell mass / trophectoderm grade (A, B-, B-/C, ...),
-                   NA for non-blastocysts
-    day          - D{floor(grade_hours / 24) + 1}: D5 ~ 96-120 h, D6 ~ 120-144 h
+Run from preprocessing/ (needs openpyxl), then crop the frames:
+    python -m frames.build_grade_frames
+    python -m segmentation.eval_segmenter --mode crops --configs A,B,C \\
+        --images-dir outputs/wcm2019_grade/uncropped_224/grade_hour_focal0 \\
+        --output-dir outputs/wcm2019_grade
 """
 from __future__ import annotations
 import argparse
@@ -46,13 +21,11 @@ from pathlib import Path
 import pandas as pd
 from PIL import Image
 
-from config import ANNOTATION_FILE, DATA_ROOT, FALLBACK_ROOT, FOCAL_DEPTH_FILTER
+from config import ANNOTATION_FILE, DATA_ROOT, FALLBACK_ROOT, FOCAL_DEPTH_FILTER, WCM_GRADE_DIR
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "segmenter_grade_output"
 DEFAULT_DATASET = "grade_hour_focal0"
 
 # {embryo_id}_{index}_{time}_{stage}_{focal_depth}.jpg
@@ -114,7 +87,9 @@ def list_frames(embryo_dir: Path) -> list[tuple[float, Path]]:
 
 
 def closest_frame(embryo_id: str, grade_hours: float) -> tuple[Path, float, str] | None:
-    """Frame closest to grade_hours: (path, time_hpi, source), or None."""
+    """Frame closest to grade_hours: (path, time_hpi, source), or None. An embryo
+    with no DATA_ROOT folder falls back to its single ~110 h frame in FALLBACK_ROOT;
+    one graded after its recording ended gets its last frame."""
     for root, source in ((DATA_ROOT, "WCM_ES"), (FALLBACK_ROOT, "fallback")):
         frames = list_frames(Path(root) / embryo_id)
         if frames:
@@ -132,6 +107,9 @@ def build_rows(grades: pd.DataFrame, late_gap: float) -> list[dict]:
             continue
         path, frame_hpi, source = found
         gap_h = abs(frame_hpi - g.grade_hours)
+        # One grade_labels.csv row. image is the key for --labels_csv downstream;
+        # exp is the grade itself for non-blastocysts (MOR, CAVM, ...), whose icm /
+        # te are NA; day D5 ~ 96-120 h, D6 ~ 120-144 h.
         rows.append({
             "image":       path.name,
             "embryo_id":   g.embryo_id,
@@ -178,8 +156,8 @@ def summarize(labels: pd.DataFrame) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--annotation_file", default=ANNOTATION_FILE)
-    parser.add_argument("--output_dir", default=str(DEFAULT_OUTPUT_DIR))
+    parser.add_argument("--annotation_file", default=str(ANNOTATION_FILE))
+    parser.add_argument("--output_dir", default=str(WCM_GRADE_DIR))
     parser.add_argument("--dataset", default=DEFAULT_DATASET,
                         help="Dataset folder name under uncropped_224/ (eval_segmenter.py keeps it under crops/<config>/)")
     parser.add_argument("--late_gap", type=float, default=2.0,

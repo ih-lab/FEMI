@@ -1,52 +1,19 @@
 """
-FEMI ICM / BS grade inference across crop pipelines
----------------------------------------------------
-Runs the fine-tuned FEMI downstream classifiers (pt_ivf_vit_{icm,bs}_classification.pth,
-trained by sur4002's pytorch-downstream-prediction-models.py) on the cropped images
-written by `eval_segmenter.py --mode pipeline --save-crops`, then flags images whose
-predicted class differs between pipeline configs. Inference only.
+Original FEMI ICM / BS classifiers on each crop pipeline's crops.
 
-Each model outputs P(label = 1), and label 1 is the POOR grade, as in training:
-    icm  ICM_Score >= 3   ICM B- or worse (ICM_Score 1 = A ... 4 = C)
-    bs   BS >= 9          blastocyst score, higher = worse
-GRADE_LABELS also defines te (TE_Score >= 3, TE B- or worse), which has no downstream
-model here; train_grade_probe_FEMI.py and train_grade_resnet.py train it.
+Runs the fine-tuned downstream models (models/pt_ivf_vit_{icm,bs}_classification.pth)
+on {crops_dir}/{config}/{dataset}/{image}, then compares the configs with each other
+and with the annotated grade. Writes predictions.csv, disagreements.csv, summary.csv
+(per config pair, McNemar), per_config.csv (accuracy, AUC), grade_accuracy.png and
+grade_roc.png; per-image probabilities are cached in {output_dir}/{model}/{config}.csv.
 
-Input layout: {crops_dir}/{config}/{dataset}/{image}
-
-Run from preprocessing/ with the FEMI environment:
-    python infer_grade_FEMI.py
-    python infer_grade_FEMI.py --configs A,C --models icm
-    python infer_grade_FEMI.py --extra_dirs segmenter_grade_output/uncropped_224
-    python infer_grade_FEMI.py --crops_dir segmenter_crops_output/crops \
-        --output_dir segmenter_crops_output/femi_grade_predictions
-    python infer_grade_FEMI.py --crops_dir scope2022_grade_output/crops \
-        --output_dir scope2022_grade_output/femi_grade_predictions \
-        --annotation_file /workdir/sur4002/IVF/Data/annotations/Scope2022_Ploidy_Grades.csv \
+Run from preprocessing/:
+    python -m grading.infer_grade_FEMI
+    python -m grading.infer_grade_FEMI --configs A,C --models icm
+    python -m grading.infer_grade_FEMI --crops_dir outputs/scope2022_grade/crops \\
+        --output_dir outputs/scope2022_grade/femi_grade_predictions \\
+        --annotation_file data/Scope2022_Ploidy_Grades.csv \\
         --id_col "Subject No" --grade_col GRADE_D5 --day_col CRYO_DAY --missing_day none
-
-Outputs in {output_dir}:
-    {model}/{config}.csv     per-image probability (reused on rerun; --overwrite to redo)
-    predictions.csv          one row per image and model: p_poor_<config>, poor_<config>,
-                             max_prob_diff, disagree, truth_poor, wrong_<config>,
-                             n_configs_wrong, correct_configs
-    disagreements.csv        rows of predictions.csv whose predicted class differs between configs
-    summary.csv              per model and config pair (plus "all"): images whose class flipped,
-                             mean / max |probability difference|, and on graded images how often
-                             only one config of the pair is wrong, with McNemar's exact p-value
-                             (raw and Holm-adjusted over the pairs)
-    per_config.csv           per model and config: share predicted poor, AUC, accuracy with
-                             95% Wilson CI, images wrong overall and among the images where
-                             the configs disagree
-    grade_accuracy.png          accuracy per config with 95% CI, and which config is more
-                                accurate (McNemar, Holm-adjusted over the config pairs)
-    grade_roc.png               ROC curve and AUC per config
-                             (the plots need truth, i.e. --annotation_file)
-
-Truth is the GRADE (and CRYO day) in --annotation_file, turned into the ICM_Score / BS the
-models were trained on. Embryos without a Gardner grade (CAV M, MOR, ...) have no truth.
-The Weill 2019 embryos there were probably in the models' training data, so AUC and error
-rates are optimistic; use them only to compare configs.
 """
 
 from __future__ import annotations
@@ -64,17 +31,14 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
-from build_grade_frames import parse_grade
-from config import ANNOTATION_FILE
-from extract_embedding_FEMI import FEMIEncoder, FrameDataset, _finish, discover_crops
+from config import ANNOTATION_FILE, FEMI_CKPT, MODELS_DIR, WCM_GRADE_DIR
+from embeddings.extract_embedding import FEMIEncoder, FrameDataset, _finish, discover_crops
+from frames.build_grade_frames import parse_grade
+from plot_style import CONFIG_COLORS, INK, INK_MUTED, SURFACE, style_axes
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_CROPS_DIR = SCRIPT_DIR / "segmenter_grade_output" / "crops"
-DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "segmenter_grade_output" / "femi_grade_predictions"
-DEFAULT_FEMI_CKPT = SCRIPT_DIR.parent / "torch_model_maskRatio075_18mill"
-DEFAULT_MODELS_DIR = SCRIPT_DIR.parent
-
-# grade -> (score column, score at or above which the grade is poor, i.e. label 1)
+# grade -> (score column, score at or above which the grade is poor). The models
+# output P(label = 1) and label 1 is the POOR grade, as in training. te has no
+# downstream model; train_grade_probe_FEMI / train_grade_resnet train it.
 GRADE_LABELS = {
     "icm": ("ICM_Score", 3),
     "te":  ("TE_Score", 3),
@@ -205,6 +169,7 @@ def load_truth(annotation_file: str | None, id_col: str = "SUBJECT_NO", grade_co
     read = pd.read_csv if Path(annotation_file).suffix.lower() == ".csv" else pd.read_excel
     df = read(annotation_file, usecols=[id_col, grade_col, day_col], dtype={id_col: str})
     df = df.rename(columns={id_col: "SUBJECT_NO"}).dropna(subset=[grade_col])
+    # Grades without Gardner parts (CAV M, MOR, ...) map to NaN scores, i.e. no truth.
     parts = df[grade_col].astype(str).str.strip().map(parse_grade).apply(pd.Series)
     components = pd.DataFrame({"Expansion_Score": parts["exp"].map(EXPANSION_SCORE),
                                "ICM_Score": parts["icm"].map(ICM_SCORE),
@@ -362,23 +327,8 @@ def summarize_configs(table: pd.DataFrame, configs: list[str]) -> pd.DataFrame:
 
 # ── Plots ─────────────────────────────────────────────────────────────────
 
-# Categorical slots of the dataviz reference palette, assigned to configs in
-# order (A, B, C, ...); the first three stay distinguishable under color blindness.
-CONFIG_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
-SURFACE, INK, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 MODEL_TITLES = {"icm": "ICM  (poor = B- or worse)", "te": "TE  (poor = B- or worse)",
                 "bs": "BS  (poor = BS ≥ 9)"}
-
-
-def _style(ax, grid_axis: str = "y") -> None:
-    ax.set_facecolor(SURFACE)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color(INK_MUTED)
-    ax.tick_params(colors=INK_MUTED, labelcolor=INK)
-    ax.grid(True, axis=grid_axis, color=GRID, lw=0.8)
-    ax.set_axisbelow(True)
 
 
 def accuracy_verdict(pm: pd.DataFrame, accuracy: pd.Series) -> tuple[str, bool]:
@@ -411,7 +361,7 @@ def draw_accuracy_panel(ax, pc: pd.DataFrame, pm: pd.DataFrame, configs: list[st
     top, and the paired-test verdict under the axis. `pc` is indexed by config."""
     from matplotlib.ticker import FuncFormatter
 
-    _style(ax, grid_axis="x")
+    style_axes(ax, grid_axis="x")
     y = np.arange(len(configs))[::-1]
     for yi, c in zip(y, configs):
         r, color = pc.loc[c], CONFIG_COLORS[configs.index(c)]
@@ -471,7 +421,7 @@ def plot_roc(table: pd.DataFrame, configs: list[str], plt, out_path: Path | None
     fig, axes = plt.subplots(1, len(models), figsize=(4.6 * len(models), 4.6),
                              squeeze=False, facecolor=SURFACE)
     for ax, model in zip(axes[0], models):
-        _style(ax, grid_axis="both")
+        style_axes(ax, grid_axis="both")
         t = graded[graded["model"] == model]
         ax.plot([0, 1], [0, 1], color=INK_MUTED, lw=1, ls="--")
         for i, c in enumerate(configs):
@@ -546,7 +496,7 @@ def report_comparison(preds: pd.DataFrame, configs: list[str], threshold: float,
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--crops_dir", default=str(DEFAULT_CROPS_DIR),
+        "--crops_dir", default=str(WCM_GRADE_DIR / "crops"),
         help="eval_segmenter.py crops folder: {crops_dir}/{config}/{dataset}/{image}",
     )
     parser.add_argument(
@@ -556,23 +506,23 @@ if __name__ == "__main__":
     parser.add_argument(
         "--extra_dirs", default=None,
         help="Comma-separated extra folders laid out as {name}/{dataset}/{image}, compared as "
-             "configs named after the folder, e.g. segmenter_grade_output/uncropped_224",
+             "configs named after the folder, e.g. outputs/wcm2019_grade/uncropped_224",
     )
     parser.add_argument(
         "--models", default="icm,bs",
         help=f"Comma-separated grade models to run, from {list(GRADE_MODELS)} (default: %(default)s)",
     )
-    parser.add_argument("--output_dir", default=str(DEFAULT_OUTPUT_DIR))
+    parser.add_argument("--output_dir", default=str(WCM_GRADE_DIR / "femi_grade_predictions"))
     parser.add_argument(
-        "--models_dir", default=str(DEFAULT_MODELS_DIR),
+        "--models_dir", default=str(MODELS_DIR),
         help="Folder holding pt_ivf_vit_{model}_classification.pth",
     )
     parser.add_argument(
-        "--femi_ckpt", default=str(DEFAULT_FEMI_CKPT),
+        "--femi_ckpt", default=str(FEMI_CKPT),
         help="PyTorch FEMI checkpoint folder; only its config.json is read",
     )
     parser.add_argument(
-        "--annotation_file", default=ANNOTATION_FILE,
+        "--annotation_file", default=str(ANNOTATION_FILE),
         help="Annotation .xlsx / .csv with embryo id, Gardner grade and biopsy day "
              "(default: config.ANNOTATION_FILE); pass '' to skip truth",
     )
@@ -605,7 +555,7 @@ if __name__ == "__main__":
     crops_dir = Path(args.crops_dir)
     if not crops_dir.is_dir():
         sys.exit(f"ERROR: crops directory not found: {crops_dir} "
-                 "(run eval_segmenter.py --mode pipeline --save-crops first)")
+                 "(run segmentation.eval_segmenter --mode crops first)")
     wanted = [c.strip() for c in args.configs.split(",")] if args.configs else None
     metas = [discover_crops(crops_dir, wanted)]
     for extra in (args.extra_dirs.split(",") if args.extra_dirs else []):
@@ -622,5 +572,7 @@ if __name__ == "__main__":
     log.info(f"Comparing configs {configs} with models {models}")
 
     preds = run_inference(models, meta_all, args)
+    # The Weill 2019 embryos were probably in the models' training data, so their
+    # AUC and error rates are optimistic; use them only to compare configs.
     truth = load_truth(args.annotation_file, args.id_col, args.grade_col, args.day_col, args.missing_day)
     report_comparison(preds, configs, args.threshold, truth, Path(args.output_dir), args.title)

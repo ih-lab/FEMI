@@ -1,39 +1,17 @@
 """
-pc_association.py
------------------
 Which principal components of a pipeline's embeddings track hour, stage,
 expansion, ICM and TE grade? Spearman correlation between each of the first
---n_pcs PC scores and each variable, for the labeled embryos at grade-hour.
+--n_pcs PC scores and each variable, for the WCM 2019 grade-hour embryos.
 
-ICM/TE quality drifts with development, so a PC that tracks expansion also
-correlates with ICM/TE. Two adjustments isolate quality from development:
-    partial          rank-based partial Spearman, controlling for expansion and hour
-    within exp {N}   plain Spearman inside one expansion grade (--within_expansion)
+Writes to {output_dir}: {model}_{config}_pc_association.csv (every test),
+_variable_correlation.csv/.png, and per PCA fit a _pc_heatmap.png plus a scatter
+of the two PCs most associated with ICM / TE. A PC's sign is arbitrary, so only
+|rho| and which variables share a PC carry meaning.
 
-PCA is fit twice (--fit_sets):
-    all          every frame; top PCs are expected to be mostly development
-    blastocyst   only embryos with ICM/TE grades, so morula/cavitation
-                 variance doesn't take up the top PCs
-
-Variables are coded by their position in plot_grade_pca.py's group lists:
-    hour        frame_hpi
-    stage       M < SB < B < EB < HB (cleavage-stage frames dropped)
-    expansion   MOR/CAV < 1 < 1-2 < 2 < 2-3 < 3 < 4-5 < 6
-    ICM, TE     A < A- < B < B- < B-/C < C   (higher = worse)
-A PC's sign is arbitrary, so only |rho| and which variables share a PC carry
-meaning - not the sign or the PC number across models.
-
-Run from preprocessing/ after extract_embedding_FEMI.py / _DINO.py:
-    python pc_association.py
-    python pc_association.py --embeddings_dir segmenter_grade_output/dino_embeddings
-    python pc_association.py --fit_sets blastocyst --n_pcs 30
-
-Outputs in {output_dir} (default segmenter_grade_output/pc_association):
-    {model}_{config}_pc_association.csv      one row per fit set x PC x variable x adjustment
-    {model}_{config}_variable_correlation.csv/.png   Spearman between the variables
-    {model}_{config}_{fit}_pc_heatmap.png    rho per PC (columns) and variable (rows)
-    {model}_{config}_{fit}_{icm,te}_pc{a}_pc{b}.png  the two PCs with the strongest
-                                             partial rho, colored by grade
+Run from preprocessing/ after embeddings.extract_embedding:
+    python -m embeddings.pc_association
+    python -m embeddings.pc_association --embeddings_dir outputs/wcm2019_grade/dino_embeddings
+    python -m embeddings.pc_association --fit_sets blastocyst --n_pcs 30
 """
 from __future__ import annotations
 import argparse
@@ -48,9 +26,10 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Rectangle
 from scipy import stats
 
-from plot_grade_pca import (BACKGROUND, EXP_GROUPS, ICM_GROUPS, STAGE_GROUPS, TE_GROUPS, TEXT,
-                            TEXT_MUTED, GRADE_DIR, finish, load_grade_data, plot_groups,
-                            stage_from_image)
+from config import WCM_GRADE_DIR
+from embeddings.plot_grade_pca import (EXP_GROUPS, ICM_GROUPS, STAGE_GROUPS, TE_GROUPS, finish,
+                                       load_grade_data, plot_groups, stage_from_image)
+from plot_style import BLUE_RAMP, DIMMED, INK, INK_MUTED
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +44,9 @@ VARIABLES = [   # (column, row label)
     ("icm", "ICM (A→C)"),
     ("te", "TE (A→C)"),
 ]
+# ICM / TE quality drifts with development, so a PC that tracks expansion also
+# correlates with ICM / TE. Quality is therefore also tested with development
+# controlled for (partial Spearman on COVARIATES) and within one expansion grade.
 QUALITY = [("icm", "ICM"), ("te", "TE")]
 COVARIATES = ["exp", "hour"]
 
@@ -80,6 +62,9 @@ def group_rank(values: pd.Series, groups) -> pd.Series:
 
 
 def encode_variables(meta: pd.DataFrame) -> pd.DataFrame:
+    """Each variable as its position in plot_grade_pca's group lists: stage
+    M < SB < B < EB < HB, expansion MOR/CAV < 1 < ... < 6, ICM / TE A < ... < C
+    (higher = worse)."""
     stage = meta["image"].map(stage_from_image)
     return pd.DataFrame({
         "hour": meta["frame_hpi"].astype(float),
@@ -151,6 +136,9 @@ def run_association(emb: np.ndarray, var: pd.DataFrame, meta: pd.DataFrame, fit_
                     n_pcs: int, within_expansion: list[str]) -> tuple[pd.DataFrame, dict]:
     """PCA per fit set and every test. Returns the results (q = Benjamini-
     Hochberg over all of them) and {fit: (row mask, PC scores, explained)}."""
+    # "all": top PCs are expected to be mostly development. 
+    # "blastocyst": only embryos with ICM / TE grades, 
+    # so morula / cavitation variance doesn't take up the top PCs.
     graded = (var["icm"].notna() & var["te"].notna()).to_numpy()
     fit_masks = {"all": np.ones(len(meta), dtype=bool), "blastocyst": graded}
     for fit in fit_sets:
@@ -210,17 +198,17 @@ def plot_heatmap(results: pd.DataFrame, rows, min_rho: float, title: str,
         2, 1, figsize=(1.1 + 0.55 * n_pcs, 1.9 + 0.42 * len(rows)), sharex=True,
         gridspec_kw={"height_ratios": [1.1, 0.42 * len(rows)], "hspace": 0.05})
 
-    ax_var.bar(np.arange(n_pcs), variance * 100, width=0.7, color="#86b6ef")
+    ax_var.bar(np.arange(n_pcs), variance * 100, width=0.7, color=BLUE_RAMP[0])
     for i, v in enumerate(variance):
-        ax_var.text(i, v * 100, f"{v:.0%}", ha="center", va="bottom", fontsize=7, color=TEXT_MUTED)
-    ax_var.set_ylabel("% variance", color=TEXT_MUTED, fontsize=8)
+        ax_var.text(i, v * 100, f"{v:.0%}", ha="center", va="bottom", fontsize=7, color=INK_MUTED)
+    ax_var.set_ylabel("% variance", color=INK_MUTED, fontsize=8)
     ax_var.set_ylim(0, variance.max() * 125)
-    ax_var.tick_params(colors=TEXT_MUTED, labelsize=7, bottom=False)
+    ax_var.tick_params(colors=INK_MUTED, labelsize=7, bottom=False)
     for side in ("top", "right"):
         ax_var.spines[side].set_visible(False)
     for side in ("left", "bottom"):
-        ax_var.spines[side].set_color(BACKGROUND)
-    ax_var.set_title(title, color=TEXT, fontsize=11)
+        ax_var.spines[side].set_color(DIMMED)
+    ax_var.set_title(title, color=INK, fontsize=11)
 
     im = ax.imshow(rho, cmap=RHO_CMAP, vmin=-1, vmax=1, aspect="auto")
     for r in range(rho.shape[0]):
@@ -228,11 +216,11 @@ def plot_heatmap(results: pd.DataFrame, rows, min_rho: float, title: str,
             v = rho[r, c]
             ax.text(c, r, f"{v:.2f}".replace("0.", ".").replace("-.", "−."),
                     ha="center", va="center", fontsize=7,
-                    color="white" if abs(v) >= 0.55 else (TEXT if strong[r, c] else TEXT_MUTED),
+                    color="white" if abs(v) >= 0.55 else (INK if strong[r, c] else INK_MUTED),
                     fontweight="bold" if strong[r, c] else "normal")
             if strong[r, c]:
                 ax.add_patch(Rectangle((c - 0.5, r - 0.5), 1, 1, fill=False,
-                                       edgecolor=TEXT, linewidth=1.2))
+                                       edgecolor=INK, linewidth=1.2))
     # Separate the raw rows from the quality-adjusted rows.
     n_raw = sum(1 for _, adjustment, _ in rows if adjustment == "raw")
     ax.axhline(n_raw - 0.5, color="white", linewidth=3)
@@ -240,15 +228,15 @@ def plot_heatmap(results: pd.DataFrame, rows, min_rho: float, title: str,
     ax.set_xticklabels([f"PC{i + 1}" for i in range(n_pcs)], fontsize=7, rotation=90)
     ax.set_yticks(range(len(rows)))
     ax.set_yticklabels(labels, fontsize=8)
-    ax.tick_params(colors=TEXT_MUTED, length=0)
+    ax.tick_params(colors=INK_MUTED, length=0)
     for side in ax.spines.values():
         side.set_visible(False)
     cbar = fig.colorbar(im, ax=[ax_var, ax], fraction=0.025, pad=0.01)
-    cbar.set_label("Spearman ρ", color=TEXT_MUTED, fontsize=8)
-    cbar.ax.tick_params(colors=TEXT_MUTED, labelsize=7)
+    cbar.set_label("Spearman ρ", color=INK_MUTED, fontsize=8)
+    cbar.ax.tick_params(colors=INK_MUTED, labelsize=7)
     cbar.outline.set_visible(False)
     fig.text(0.01, 0.005, f"Outlined: q < 0.05 (Benjamini-Hochberg) and |ρ| ≥ {min_rho}. "
-             "PC signs are arbitrary.", fontsize=7, color=TEXT_MUTED)
+             "PC signs are arbitrary.", fontsize=7, color=INK_MUTED)
     return finish(fig, out_path, dpi=150, facecolor="white", bbox_inches="tight")
 
 
@@ -268,19 +256,19 @@ def plot_variable_correlation(var: pd.DataFrame, title: str, out_path: Path | No
         for c in range(len(labels)):
             v = corr.iat[r, c]
             ax.text(c, r, f"{v:.2f}", ha="center", va="center", fontsize=8,
-                    color="white" if abs(v) >= 0.55 else TEXT)
+                    color="white" if abs(v) >= 0.55 else INK)
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, fontsize=8, rotation=30, ha="right")
     ax.set_yticks(range(len(labels)))
     ax.set_yticklabels(labels, fontsize=8)
-    ax.tick_params(colors=TEXT_MUTED, length=0)
+    ax.tick_params(colors=INK_MUTED, length=0)
     for side in ax.spines.values():
         side.set_visible(False)
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
-    cbar.set_label("Spearman ρ (pairwise complete)", color=TEXT_MUTED, fontsize=8)
-    cbar.ax.tick_params(colors=TEXT_MUTED, labelsize=7)
+    cbar.set_label("Spearman ρ (pairwise complete)", color=INK_MUTED, fontsize=8)
+    cbar.ax.tick_params(colors=INK_MUTED, labelsize=7)
     cbar.outline.set_visible(False)
-    ax.set_title(title, color=TEXT, fontsize=11)
+    ax.set_title(title, color=INK, fontsize=11)
     fig.tight_layout()
     return finish(fig, out_path, dpi=150, facecolor="white")
 
@@ -299,11 +287,11 @@ def plot_quality_pcs(scores: np.ndarray, explained: np.ndarray, meta_fit: pd.Dat
 if __name__ == "__main__":
     matplotlib.use("Agg")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--embeddings_dir", default=str(GRADE_DIR / "femi_embeddings"),
-                        help="extract_embedding_*.py output dir ({dir}/{config}/embeddings.npy)")
+    parser.add_argument("--embeddings_dir", default=str(WCM_GRADE_DIR / "femi_embeddings"),
+                        help="extract_embedding output dir ({dir}/{config}/embeddings.npy)")
     parser.add_argument("--config", default="C")
-    parser.add_argument("--labels_csv", default=str(GRADE_DIR / "grade_labels.csv"))
-    parser.add_argument("--output_dir", default=str(GRADE_DIR / "pc_association"))
+    parser.add_argument("--labels_csv", default=str(WCM_GRADE_DIR / "grade_labels.csv"))
+    parser.add_argument("--output_dir", default=str(WCM_GRADE_DIR / "pc_association"))
     parser.add_argument("--n_pcs", type=int, default=20)
     parser.add_argument("--fit_sets", default="all,blastocyst",
                         help="Comma-separated PCA fits: all (every frame) and/or "

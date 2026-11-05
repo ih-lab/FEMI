@@ -1,28 +1,15 @@
 """
-plot_grade_errors.py
---------------------
-A closer look at the embryos a grade model got wrong, for one model, dataset and
-pipeline config: where every embryo's P(poor) falls relative to the cutoff, and
-the misclassified crops themselves with what the model said.
+The embryos a grade model got wrong, for one model, dataset and pipeline config.
 
-Reads the predictions.csv written by infer_grade_FEMI.py (original FEMI models),
-train_grade_probe_FEMI.py (FEMI probe) or train_grade_resnet.py (ResNet-18), the
-crops they ran on, and the Gardner grade from the dataset's annotation file.
+Reads a grade report's predictions.csv (infer_grade_FEMI, train_grade_probe_FEMI or
+train_grade_resnet) and writes to {report folder}/errors_{config}/:
+grade_prob_hist.png (where P(poor) falls for embryos labeled good vs. poor),
+errors_{grade}.png (galleries of misclassified crops) and wrong.csv.
 
-Run from preprocessing/ with the FEMI environment:
-    python plot_grade_errors.py                                  # FEMI probe, Scope2022, A
-    python plot_grade_errors.py --model original --dataset wcm2019 --config C
-    python plot_grade_errors.py --pick random --n_per_type 18
-    python plot_grade_errors.py --all                            # every model and dataset
-
-Outputs in {report folder}/errors_{config}/:
-    grade_prob_hist.png      per grade: P(poor) of the embryos labeled good and labeled
-                             poor, overlaid as % of each label; the misclassified part of
-                             each (wrong side of the cutoff) has a stronger fill
-    errors_{grade}.png       misclassified crops, good called poor and poor called good,
-                             each with a P(poor) bar (in its label's color), the true grade
-                             and the other configs' P
-    wrong.csv                every misclassified embryo, most confident first
+Run from preprocessing/:
+    python -m grading.plot_grade_errors                          # FEMI probe, Scope2022, A
+    python -m grading.plot_grade_errors --model original --dataset wcm2019 --config C
+    python -m grading.plot_grade_errors --all --config C         # every model and dataset
 """
 
 from __future__ import annotations
@@ -35,17 +22,19 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-from infer_grade_FEMI import (GRADE_LABELS, GRID, INK, INK_MUTED, MODEL_TITLES, SURFACE, _style)
-from train_grade_probe_FEMI import DATASETS
+from config import OUTPUTS_DIR, SCOPE_GRADE_DIR, WCM_GRADE_DIR
+from grading.infer_grade_FEMI import GRADE_LABELS, MODEL_TITLES
+from grading.train_grade_probe_FEMI import DATASETS
+from plot_style import GRID, INK, INK_MUTED, SURFACE, style_axes
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+# (model, dataset) -> report folder holding predictions.csv
 REPORTS = {
-    ("original", "scope2022"): SCRIPT_DIR / "scope2022_grade_output" / "femi_grade_predictions",
-    ("original", "wcm2019"):   SCRIPT_DIR / "segmenter_grade_output" / "femi_grade_predictions",
-    ("probe", "scope2022"):    SCRIPT_DIR / "grade_probe_output" / "scope2022",
-    ("probe", "wcm2019"):      SCRIPT_DIR / "grade_probe_output" / "wcm2019",
-    ("resnet", "scope2022"):   SCRIPT_DIR / "grade_resnet_output" / "scope2022",
-    ("resnet", "wcm2019"):     SCRIPT_DIR / "grade_resnet_output" / "wcm2019",
+    ("original", "scope2022"): SCOPE_GRADE_DIR / "femi_grade_predictions",
+    ("original", "wcm2019"):   WCM_GRADE_DIR / "femi_grade_predictions",
+    ("probe", "scope2022"):    OUTPUTS_DIR / "grade_probe" / "scope2022",
+    ("probe", "wcm2019"):      OUTPUTS_DIR / "grade_probe" / "wcm2019",
+    ("resnet", "scope2022"):   OUTPUTS_DIR / "grade_resnet" / "scope2022",
+    ("resnet", "wcm2019"):     OUTPUTS_DIR / "grade_resnet" / "wcm2019",
 }
 MODEL_NAMES = {"original": "Original FEMI", "probe": "FEMI probe", "resnet": "ResNet-18"}
 DATASET_NAMES = {"scope2022": "Scope2022", "wcm2019": "WCM 2019"}
@@ -102,7 +91,7 @@ def plot_histograms(table: pd.DataFrame, threshold: float, title: str, plt, out_
     fig, axes = plt.subplots(1, len(grades), figsize=(4.6 * len(grades), 4.6), squeeze=False,
                              facecolor=SURFACE)
     for ax, grade in zip(axes[0], grades):
-        _style(ax)
+        style_axes(ax)
         t = table[table["model"] == grade]
         lines, errors = [], []
         # label, color, error type, bins on the wrong side of the cutoff
@@ -158,8 +147,9 @@ def _caption(r: pd.Series, grade: str, config: str, configs: list[str]) -> str:
 def plot_gallery(table: pd.DataFrame, grade: str, config: str, configs: list[str], n: int,
                  how: str, seed: int, threshold: float, title: str, plt, out_path: Path) -> None:
     """Misclassified crops: good called poor (top) and poor called good (bottom).
-    Under each crop, a bar shows P(poor) with the cutoff tick. Laid out in inches:
-    each tile is a square crop over a fixed-height caption."""
+    Under each crop, a bar shows P(poor) (in its label's color) with the cutoff tick,
+    then the true grade and the other configs' P. Laid out in inches: each tile is a
+    square crop over a fixed-height caption."""
     t = table[table["model"] == grade]
     n_cols, img, cap, gap, head, top = 6, 1.9, 0.95, 0.12, 0.45, 0.75
     groups = [(e, pick(t, e, n, how, seed)) for e in ("good called poor", "poor called good")]

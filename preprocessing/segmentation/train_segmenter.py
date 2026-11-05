@@ -1,56 +1,26 @@
 """
-train_segmenter.py
-
 Train or fine-tune the embryo segmenter on (raw image, binary mask) pairs.
+
 Masks are 0/255 images named "<image_stem><mask_suffix><mask_ext>" (default
-"_mask.png", as written by labelme_json_to_mask.py). Image and mask are
-resized together to 224x224 at load time.
+"_mask.png", as written by labelme_json_to_mask). Repeat --images-dir / --masks-dir
+for several sources; on a stem collision the later source wins. Validation is a
+random --val-frac split, or fixed sets via --val-images-dir. Each run writes
+checkpoints, latest.pt, training_history.csv and training_curves.png to --output-dir.
 
-Data:
-  - Repeat --images-dir/--masks-dir for several sources; on a filename stem
-    collision the later source wins, so list corrected masks last.
-  - The original paper dataset names masks like the image: use
-    --mask-suffix "" --mask-ext .jpg.
-  - Validation is a random --val-frac split (default 0.2), or a fixed set via
-    --val-images-dir/--val-masks-dir, optionally topped up with --extra-val-frac.
-
-Options worth knowing:
-  --skip-connections    train SegmenterModelSkip; most production weights still
-                        transfer (see load_compatible_state_dict)
-  --brightness-correct  apply automatic_brightness_and_contrast() as at inference
-  --freeze-encoder      fine-tune only the decoder
-
-Each run writes checkpoints, latest.pt, training_history.csv, and (unless
---no-plot) training_curves.png to --output-dir.
-
-Usage:
-    # Check pairing/alignment first:
-    python train_segmenter.py --images-dir raw/ --masks-dir masks/ \\
+Run from preprocessing/ (check pairing first with --preview-only):
+    python -m segmentation.train_segmenter --images-dir raw/ --masks-dir masks/ \\
         --preview-only --preview-dir preview/
-
-    # Fine-tune from production weights:
-    python train_segmenter.py --images-dir raw/ --masks-dir masks/ \\
-        --epochs 50 --output-dir EmbryoSegmenter/weights_finetuned
-
-    # U-Net variant:
-    python train_segmenter.py --images-dir raw/ --masks-dir masks/ \\
-        --skip-connections --epochs 50 --output-dir EmbryoSegmenter/weights_skip
-
-    # Original paper data + new Labelme labels, with fixed validation sets:
-    python train_segmenter.py \\
-        --images-dir mask/psd --masks-dir mask/Embryo \\
-        --images-dir new_labels/raw_images --masks-dir new_labels/masks \\
-        --mask-suffix "" --mask-suffix _mask \\
-        --mask-ext .jpg --mask-ext .png \\
-        --val-images-dir mask_valid/psd --val-masks-dir mask_valid/Embryo \\
-        --val-images-dir new_valid/raw_images --val-masks-dir new_valid/mask_valid \\
-        --val-mask-suffix "" --val-mask-suffix _mask \\
-        --val-mask-ext .jpg --val-mask-ext .png \\
-        --freeze-encoder \\
-        --epochs 50 --output-dir EmbryoSegmenter/weights_finetuned
-
-Check a new checkpoint with run_segmenter_inspect.py --weights or
-eval_segmenter.py before promoting it.
+    python -m segmentation.train_segmenter --images-dir raw/ --masks-dir masks/ \\
+        --skip-connections --epochs 50
+    # Original paper data + Labelme labels, with fixed validation sets:
+    python -m segmentation.train_segmenter \\
+        --images-dir data/mask/psd --masks-dir data/mask/Embryo \\
+        --images-dir data/new_labels/raw_images --masks-dir data/new_labels/masks \\
+        --mask-suffix "" --mask-suffix _mask --mask-ext .jpg --mask-ext .png \\
+        --val-images-dir data/mask_valid/psd --val-masks-dir data/mask_valid/Embryo \\
+        --val-images-dir data/new_valid/raw_images --val-masks-dir data/new_valid/mask_valid \\
+        --val-mask-suffix "" --val-mask-suffix _mask --val-mask-ext .jpg --val-mask-ext .png \\
+        --freeze-encoder --epochs 50
 """
 
 import argparse
@@ -65,12 +35,10 @@ import torch.nn as nn
 from PIL import Image, ImageEnhance
 from torch.utils.data import DataLoader, Dataset
 
-from EmbryoSegmenter.SegmenterModel import SegmenterModel, SegmenterModelSkip
+from config import SEGMENTER_DIR
+from segmentation.EmbryoSegmenter.SegmenterModel import SegmenterModel, SegmenterModelSkip
 
-DEFAULT_INIT_WEIGHTS = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "EmbryoSegmenter", "weights", "epoch_102_loss_0.098710.pt",
-)
+DEFAULT_INIT_WEIGHTS = str(SEGMENTER_DIR / "weights" / "epoch_102_loss_0.098710.pt")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 
 
@@ -230,7 +198,7 @@ class SegmentationDataset(Dataset):
 
         if self.brightness_correct:
             # Local import: eval_segmenter imports this module.
-            from eval_segmenter import automatic_brightness_and_contrast
+            from segmentation.eval_segmenter import automatic_brightness_and_contrast
             img = Image.fromarray(automatic_brightness_and_contrast(np.asarray(img)))
 
         if self.augment:
@@ -425,8 +393,8 @@ def main():
                         help="Disable train-time augmentation (flips/rotation/brightness jitter).")
     parser.add_argument("--no-plot", action="store_true",
                         help="Skip training_curves.png.")
-    parser.add_argument("--output-dir", default="EmbryoSegmenter/weights_finetuned",
-                        help="Checkpoint directory (default: EmbryoSegmenter/weights_finetuned).")
+    parser.add_argument("--output-dir", default=str(SEGMENTER_DIR / "weights_finetuned"),
+                        help="Checkpoint directory (default: %(default)s).")
     parser.add_argument("--device", default=None, help="cuda / cpu (default: auto-detect).")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--preview-only", action="store_true",
@@ -440,6 +408,7 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
+    # ── Data: training pairs and the validation split ──
     print("Discovering (image, mask) pairs...")
     pairs_by_stem = discover_pairs(args.images_dir, args.masks_dir, args.mask_suffix, args.mask_ext)
     if args.manifest:
@@ -462,6 +431,7 @@ def main():
                   "Check --val-images-dir/--val-masks-dir/--mask-suffix/--mask-ext.",
                   file=sys.stderr)
             sys.exit(1)
+        # A stem in both would be validated on its own training example.
         overlap = set(pairs_by_stem) & set(val_pairs_by_stem)
         if overlap:
             print(f"WARNING: {len(overlap)} filename stem(s) appear in BOTH the training and "
@@ -507,6 +477,7 @@ def main():
         save_preview(preview_dataset, args.preview_dir, n=args.preview_n)
         return
 
+    # ── Model ──
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
@@ -534,6 +505,7 @@ def main():
                   f"Pass --from-scratch to train from random initialization instead.",
                   file=sys.stderr)
             sys.exit(1)
+        # Production weights are SegmenterModel; into the U-Net only matching shapes load.
         if args.skip_connections:
             n_loaded, n_total, skipped_layers = load_compatible_state_dict(
                 model, args.init_weights, device)
@@ -556,6 +528,7 @@ def main():
     optimizer = torch.optim.Adam(
         (p for p in model.parameters() if p.requires_grad), lr=args.lr)
 
+    # ── Train: a checkpoint at every new best validation loss, plus latest.pt ──
     os.makedirs(args.output_dir, exist_ok=True)
     best_val_loss = float("inf")
     history = []
@@ -595,12 +568,12 @@ def main():
         if not args.no_plot:
             plot_training_curves(history, os.path.join(args.output_dir, "training_curves.png"))
     print("Next step: visually compare against production with, e.g.:")
-    print(f"    python run_segmenter_inspect.py --weights {args.output_dir}/<best_checkpoint>.pt "
+    print(f"    python -m segmentation.run_segmenter_inspect --weights {args.output_dir}/<best_checkpoint>.pt "
           f"--input-dir problematic_raw_images/")
     if args.skip_connections:
-        print("(run_segmenter_inspect.py auto-detects this is a SegmenterModelSkip checkpoint "
+        print("(run_segmenter_inspect auto-detects this is a SegmenterModelSkip checkpoint "
               "from its tensor shapes - no extra flag needed.)")
-    print("Only copy the new checkpoint over EmbryoSegmenter/weights/ once you're satisfied "
+    print("Only copy the new checkpoint over segmentation/EmbryoSegmenter/weights/ once you're satisfied "
           "it's at least as good on your held-out/problematic images.")
 
 
