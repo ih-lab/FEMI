@@ -303,14 +303,20 @@ def apply_contour_filter(contour, raw_mask, args):
     raise ValueError(f"Contour function {contour!r} not supported")
 
 
+def crop_box(result, img_w, img_h):
+    """The box a config's crop is cut from: the raw box for "warp", squared for "squarify"."""
+    min_x, min_y, max_x, max_y = result["bbox"]
+    if result["crop_style"] == "squarify":
+        min_x, min_y, max_x, max_y = squarify_bbox(min_x, min_y, max_x, max_y, img_w, img_h)
+    return min_x, min_y, max_x, max_y
+
+
 def render_pipeline_crop(img, result, out_size=(224, 224)):
     """The 224x224 crop a config would write, cut from the original (not
     brightness-adjusted) frame. "warp" slices the raw box directly;
     "squarify" squares it first."""
-    min_x, min_y, max_x, max_y = result["bbox"]
     h, w = img.shape[0], img.shape[1]
-    if result["crop_style"] == "squarify":
-        min_x, min_y, max_x, max_y = squarify_bbox(min_x, min_y, max_x, max_y, w, h)
+    min_x, min_y, max_x, max_y = crop_box(result, w, h)
     crop = img[int(min_y):int(max_y), int(min_x):int(max_x)]
     if crop.size == 0:
         crop = img
@@ -1634,6 +1640,7 @@ def run_crops_mode(args):
                     "dataset": dataset_name, "config": config, "image": fname,
                     "crop_path": crop_path,
                     "bbox_xyxy": " ".join(str(int(v)) for v in result["bbox"]),
+                    "crop_box_xyxy": " ".join(str(int(v)) for v in crop_box(result, img_w, img_h)),
                     "crop_area_fraction": round(diag["crop_area_fraction"], 4),
                     "bbox_aspect_ratio": round(diag["bbox_aspect_ratio"], 4),
                     "touches_border": diag["touches_border"],
@@ -1647,13 +1654,16 @@ def run_crops_mode(args):
                 elapsed = time.perf_counter() - t_start
                 print(f"  [{dataset_name}] {i}/{len(fnames)} images ({elapsed / 60:.1f} min elapsed)")
 
+        # Rewrite the manifest after every dataset, so an interrupted run keeps
+        # the diagnostics of the datasets it finished.
+        if manifest_rows:
+            os.makedirs(args.output_dir, exist_ok=True)
+            write_csv(os.path.join(args.output_dir, "crop_manifest.csv"), manifest_rows)
+
     if not manifest_rows:
         print("ERROR: no non-blank images found.", file=sys.stderr)
         sys.exit(1)
-
-    os.makedirs(args.output_dir, exist_ok=True)
     manifest_path = os.path.join(args.output_dir, "crop_manifest.csv")
-    write_csv(manifest_path, manifest_rows)
 
     print("\n=== Crop summary per config ===")
     for config in configs_to_run:

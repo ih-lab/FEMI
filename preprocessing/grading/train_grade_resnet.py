@@ -4,9 +4,15 @@ ResNet-18 baseline for train_grade_probe_FEMI: the same pipeline-fair experiment
 ImageNet-pretrained ResNet-18 fine-tuned end to end on each config's own
 Scope2022 crops instead of a probe on frozen FEMI features.
 
-Writes folds.csv, training_log.csv, preds/{dataset}__{model}__{config}.csv (cached;
---overwrite retrains) and the scope2022/, wcm2019/ reports to {output_dir}.
+Writes folds.csv, training_log.csv, preds/{dataset}__{model}__{config}.csv and
+fold_models/{model}_{config}_fold{k}.pt (cached together; --overwrite retrains) and the
+scope2022/, wcm2019/ reports to {output_dir}. The fold models let new frames of a
+Scope2022 embryo be scored by the model that never saw its patient.
 --gpus 0,1,3 runs one worker per GPU, with the configs dealt round-robin.
+
+Training is deterministic: the same --seed, data, library versions and GPU model give
+bit-identical weights and predictions (cuDNN autotuning off, deterministic kernels only;
+see make_deterministic). A different seed still gives a different model.
 
 Run from preprocessing/ (needs torchvision), after train_grade_probe_FEMI's prerequisites:
     python -m grading.train_grade_resnet --gpus 0,1,3
@@ -27,6 +33,10 @@ import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
+
+# cuBLAS needs a fixed workspace for deterministic matrix products; it is read when
+# CUDA starts, so set it before any CUDA call (spawned workers inherit it).
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 from config import OUTPUTS_DIR, PREPROCESSING_DIR
 from embeddings.extract_embedding import discover_crops
@@ -73,10 +83,29 @@ def to_input(batch: torch.Tensor, augment: bool, generator: torch.Generator | No
 
 # ── Model ─────────────────────────────────────────────────────────────────
 
+def make_deterministic() -> None:
+    """Same seed -> same model. cudnn.benchmark picks convolution algorithms by timing,
+    and several cuDNN / CUDA kernels sum gradients in whatever order threads finish;
+    both make reruns drift apart. Forbid them (an op without a deterministic version
+    then raises instead of silently differing)."""
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.use_deterministic_algorithms(True)
+
+
+class GlobalAvgPool(torch.nn.Module):
+    """ResNet's AdaptiveAvgPool2d(1) as a plain mean: the same output, but its
+    backward pass is deterministic on CUDA (adaptive pooling's is not)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.mean(dim=(2, 3), keepdim=True)
+
+
 def new_resnet18(device: torch.device) -> torch.nn.Module:
     from torchvision.models import ResNet18_Weights, resnet18
 
     model = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1)
+    model.avgpool = GlobalAvgPool()
     model.fc = torch.nn.Linear(model.fc.in_features, 1)
     return model.to(device, memory_format=torch.channels_last)
 
@@ -139,8 +168,13 @@ def pred_path(out: Path, dataset: str, model: str, config: str) -> Path:
     return out / "preds" / f"{dataset}__{model}__{config}.csv"
 
 
-def done(out: Path, model: str, config: str) -> bool:
-    return all(pred_path(out, name, model, config).exists() for name in DATASETS)
+def fold_model_path(out: Path, model: str, config: str, fold: int) -> Path:
+    return out / "fold_models" / f"{model}_{config}_fold{fold}.pt"
+
+
+def done(out: Path, model: str, config: str, n_folds: int) -> bool:
+    return (all(pred_path(out, name, model, config).exists() for name in DATASETS)
+            and all(fold_model_path(out, model, config, k).exists() for k in range(n_folds)))
 
 
 def run_worker(configs: list[str], models: list[str], args, device: torch.device) -> None:
@@ -148,10 +182,10 @@ def run_worker(configs: list[str], models: list[str], args, device: torch.device
     folds = pd.read_csv(out / "folds.csv", dtype={"embryo_id": str, "patient_id": str})
     truth = {name: load_truth(spec["annotation_file"], spec["id_col"], spec["grade_col"],
                               spec["day_col"], spec["missing_day"]) for name, spec in DATASETS.items()}
-    torch.backends.cudnn.benchmark = True
+    make_deterministic()
 
     for config in configs:
-        todo = [m for m in models if args.overwrite or not done(out, m, config)]
+        todo = [m for m in models if args.overwrite or not done(out, m, config, args.n_folds)]
         if not todo:
             log.info(f"[{config}] predictions exist for {models} - skipping (--overwrite to retrain)")
             continue
@@ -176,6 +210,8 @@ def run_worker(configs: list[str], models: list[str], args, device: torch.device
                                                            args.seed + k, args, device)
                 oof[test] = predict(net, rows_images[torch.from_numpy(np.flatnonzero(test)).to(device)],
                                     args.batch_size)
+                fold_model_path(out, model_name, config, k).parent.mkdir(exist_ok=True)
+                torch.save(net.state_dict(), fold_model_path(out, model_name, config, k))
                 for name in ext_probs:
                     ext_probs[name].append(predict(net, crops[name][1], args.batch_size))
                 log_rows.append({"model": model_name, "config": config, "fold": k,
@@ -255,7 +291,7 @@ if __name__ == "__main__":
     log.info(f"{len(folds)} {TRAIN_DATASET} embryos from {folds['patient_id'].nunique()} patients "
              f"in {args.n_folds} folds")
 
-    todo = [c for c in configs if args.overwrite or not all(done(out, m, c) for m in models)]
+    todo = [c for c in configs if args.overwrite or not all(done(out, m, c, args.n_folds) for m in models)]
     gpus = [g.strip() for g in args.gpus.split(",")]
     if len(gpus) == 1 or len(todo) <= 1:
         run_worker(todo, models, args, torch.device(f"cuda:{gpus[0]}"))

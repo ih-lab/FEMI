@@ -7,6 +7,9 @@ hyperparameter search, so only the crops differ. Configs are compared on held-ou
 Scope2022 embryos (out-of-fold) and on the WCM 2019 embryos (external), with
 infer_grade_FEMI's report (predictions.csv, summary.csv, per_config.csv, plots)
 in {output_dir}/scope2022/ and wcm2019/, plus folds.csv and model_selection.csv.
+Each fold's probe is saved to {output_dir}/fold_models/{grade}_{config}_fold{k}.joblib,
+so new frames of a Scope2022 embryo can be scored by the probe that never saw its
+patient (grading.score_stability_frames).
 
 Run from preprocessing/ after frames.build_scope_grade_frames and
 segmentation.eval_segmenter --mode crops for both datasets:
@@ -21,6 +24,7 @@ import logging
 import sys
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 import torch
@@ -216,6 +220,8 @@ if __name__ == "__main__":
                 test = rows["fold"].to_numpy() == k
                 probe, C, val_loss, val_auc = fit_probe(X[~test], y[~test], groups[~test], args.seed + k)
                 oof[test] = probe.predict_proba(X[test])[:, 1]
+                (out / "fold_models").mkdir(exist_ok=True)
+                joblib.dump(probe, out / "fold_models" / f"{model}_{config}_fold{k}.joblib")
                 for name, emb in ext.items():
                     ext_probs[name].append(probe.predict_proba(np.stack(emb.to_numpy()))[:, 1])
                 selection.append({"model": model, "config": config, "fold": k, "n_train": int((~test).sum()),
