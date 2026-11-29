@@ -118,7 +118,7 @@ def plot_histograms(table: pd.DataFrame, threshold: float, title: str, plt, out_
         ax.set_ylim(0, max(pct.max() for pct, _ in lines) * 1.05)
         ax.set_xlabel("model's P(poor)", color=INK)
         if ax is axes[0, 0]:
-            ax.set_ylabel(f"% of embryos with that label (bins of {1 / N_BINS:g})", color=INK)
+            ax.set_ylabel(f"% of embryos (bins of {1 / N_BINS:g})", color=INK)
         ax.set_title(f"{MODEL_TITLES[grade]}\n" + "\n".join(errors), fontsize=10, color=INK, loc="left")
     fig.legend([plt.Line2D([0], [0], color=GOOD, lw=2), plt.Line2D([0], [0], color=POOR, lw=2),
                 plt.Rectangle((0, 0), 1, 1, color=INK_MUTED, alpha=0.15),
@@ -129,7 +129,7 @@ def plot_histograms(table: pd.DataFrame, threshold: float, title: str, plt, out_
                 "hatched fill: misclassified (wrong side of cutoff)", f"cutoff {threshold:g}"],
                frameon=False, fontsize=9, labelcolor=INK, loc="lower center",
                ncol=5 if len(grades) >= 3 else 3)   # two rows when the figure is narrow
-    fig.suptitle(f"Where the model's P(poor) falls, by the embryologist's label\n{title}",
+    fig.suptitle(f"P(poor) Distribution by Task\n{title}",
                  color=INK, x=0.02, ha="left", fontsize=12)
     fig.tight_layout(rect=(0, 0.06 if len(grades) >= 3 else 0.1, 1, 0.97))
     fig.savefig(out_path, dpi=150, facecolor=SURFACE)

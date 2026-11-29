@@ -246,9 +246,7 @@ def plot_accuracy(acc: pd.DataFrame, dataset: str, plt, out_path: Path) -> None:
     handles, names = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, names, frameon=False, fontsize=10, labelcolor=INK, loc="upper right", ncol=2)
     fig.suptitle(f"Accuracy of A and C on all frames vs. on frames where A's crop is flawed or the crops differ "
-                 f"\u00b7 {DATASET_NAMES[dataset]}\n"
-                 "Dots = accuracy with 95% CI.  Above each pair: C \u2212 A in percentage points, paired 95% CI "
-                 f"(bootstrap over {unit}); bold = CI excludes 0.",
+                 f"\u00b7 {DATASET_NAMES[dataset]}\n",
                  color=INK, x=0.01, ha="left", fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.955))
     fig.savefig(out_path, dpi=150, facecolor=SURFACE)
@@ -304,11 +302,11 @@ def plot_flag_proportions(frames_all: pd.DataFrame, plt, out_dir: Path) -> None:
     ax.set_xlim(0, xmax)
     ax.set_xlabel(f"% of all embryos (one graded frame each; axis shows 0\u2013{xmax:.0f}%)", color=INK)
     ax.legend(frameon=False, fontsize=9, labelcolor=INK, ncol=3, loc="upper left", bbox_to_anchor=(0, -0.22))
-    ax.set_title("How many embryos have a flagged crop, or crops that differ between A and C?\n"
-                 "Flagged = the pipeline's own segmenter warnings: full-image fallback, likely distortion, or "
-                 "possible background picked up.\nCrops differ = A vs C box IoU < 0.71 or the least similar 5% "
-                 "of FEMI embeddings (the same embryos in both bars of a dataset).", color=INK, fontsize=10,
-                 loc="left")
+    # ax.set_title("How many embryos have a flagged crop, or crops that differ between A and C?\n"
+    #              "Flagged = the pipeline's own segmenter warnings: full-image fallback, likely distortion, or "
+    #              "possible background picked up.\nCrops differ = A vs C box IoU < 0.71 or the least similar 5% "
+    #              "of FEMI embeddings (the same embryos in both bars of a dataset).", color=INK, fontsize=10,
+    #              loc="left")
     fig.tight_layout()
     fig.savefig(out_dir / "flagged_proportions.png", dpi=150, facecolor=SURFACE, bbox_inches="tight")
     plt.close(fig)

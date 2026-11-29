@@ -7,6 +7,8 @@ their grade_accuracy.png) and writes grade_accuracy_overview.png / .csv.
 
 Run from preprocessing/ after the three grading scripts:
     python -m grading.plot_grade_overview
+    python -m grading.plot_grade_overview --reports_dir outputs/pipeline_F --output_dir outputs/pipeline_F/overview
+(--reports_dir: reports laid out as {reports_dir}/{original,probe,resnet}/{dataset}/)
 """
 
 from __future__ import annotations
@@ -36,6 +38,12 @@ SOURCES = {
 GRADE_NAMES = {"icm": "ICM", "te": "TE", "bs": "BS"}
 
 log = logging.getLogger(__name__)
+
+
+def use_reports_dir(root: Path) -> None:
+    """Read the reports from {root}/{original,probe,resnet}/{dataset}/ instead."""
+    for dataset, (title, note, models) in SOURCES.items():
+        SOURCES[dataset] = (title, note, [(MODEL_NAMES[m], root / m / dataset) for m in MODEL_NAMES])
 
 
 def load_reports() -> dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]]:
@@ -98,13 +106,13 @@ def plot_overview(reports: dict, out_path: Path, plt) -> pd.DataFrame:
                           "verdict": verdict} for c in configs]
         block.subplots_adjust(left=0.05, right=0.98, top=0.88, bottom=0.08, hspace=0.95, wspace=0.18)
 
-    fig.text(0.01, 1.0,
-             "Which pipeline classifies embryos most accurately, per model?\n"
-             "Poor = ICM B- or worse, TE B- or worse, BS ≥ 9. Accuracy = % of graded embryos whose poor / "
-             "good call (p_poor ≥ 0.5) matches the truth; line = 95% CI.\n"
-             "Verdict: McNemar exact test, pairing each embryo's calls, Holm-adjusted over the pipeline "
-             "pairs. Each block shares one x-axis width.",
-             ha="left", va="bottom", fontsize=10, color=INK)
+    # fig.text(0.01, 1.0,
+    #          "Which pipeline classifies embryos most accurately, per model?\n"
+    #          "Poor = ICM B- or worse, TE B- or worse, BS ≥ 9. Accuracy = % of graded embryos whose poor / "
+    #          "good call (p_poor ≥ 0.5) matches the truth; line = 95% CI.\n"
+    #          "Verdict: McNemar exact test, pairing each embryo's calls, Holm-adjusted over the pipeline "
+    #          "pairs. Each block shares one x-axis width.",
+    #          ha="left", va="bottom", fontsize=10, color=INK)
     # tight bbox: the header sits above the subfigures
     fig.savefig(out_path, dpi=150, bbox_inches="tight", facecolor=SURFACE)
     plt.close(fig)
@@ -114,7 +122,11 @@ def plot_overview(reports: dict, out_path: Path, plt) -> pd.DataFrame:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output_dir", default=str(OUTPUTS_DIR / "grade_overview"))
+    parser.add_argument("--reports_dir", default=None,
+                        help="Reports laid out as {reports_dir}/{original,probe,resnet}/{dataset}/")
     args = parser.parse_args()
+    if args.reports_dir:
+        use_reports_dir(Path(args.reports_dir))
 
     import matplotlib
     matplotlib.use("Agg")

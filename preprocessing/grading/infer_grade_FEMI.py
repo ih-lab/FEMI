@@ -34,7 +34,7 @@ from torch.utils.data import DataLoader
 from config import ANNOTATION_FILE, FEMI_CKPT, MODELS_DIR, WCM_GRADE_DIR
 from embeddings.extract_embedding import FEMIEncoder, FrameDataset, _finish, discover_crops
 from frames.build_grade_frames import parse_grade
-from plot_style import CONFIG_COLORS, INK, INK_MUTED, SURFACE, style_axes
+from plot_style import INK, INK_MUTED, SURFACE, config_color, style_axes
 
 # grade -> (score column, score at or above which the grade is poor). The models
 # output P(label = 1) and label 1 is the POOR grade, as in training. te has no
@@ -364,7 +364,7 @@ def draw_accuracy_panel(ax, pc: pd.DataFrame, pm: pd.DataFrame, configs: list[st
     style_axes(ax, grid_axis="x")
     y = np.arange(len(configs))[::-1]
     for yi, c in zip(y, configs):
-        r, color = pc.loc[c], CONFIG_COLORS[configs.index(c)]
+        r, color = pc.loc[c], config_color(c)
         ax.plot([r["accuracy_ci_low"], r["accuracy_ci_high"]], [yi, yi], color=color, lw=2,
                 solid_capstyle="round")
         ax.plot(r["accuracy"], yi, "o", ms=9, color=color, mec=SURFACE, mew=2)
@@ -399,15 +399,15 @@ def plot_accuracy(per_config: pd.DataFrame, pairs: pd.DataFrame, configs: list[s
         draw_accuracy_panel(ax, pc, pairs[(pairs["model"] == model) & (pairs["pair"] != "all")],
                             configs, span,
                             f"{MODEL_TITLES.get(model, model)}\n{pc['n_with_truth'].iloc[0]} graded embryos")
-    fig.suptitle("Which pipeline classifies embryos most accurately?" + (f"\n{title}" if title else ""),
+    fig.suptitle("Accuracy comparison between pipelines" + (f"\n{title}" if title else ""),
                  color=INK, x=0.02, ha="left", fontsize=12)
-    fig.text(0.02, 0.01,
-             f"Accuracy = % of graded embryos whose poor / good call (p_poor ≥ {threshold:g}) "
-             "matches the truth; line = 95% CI.\n"
-             "Verdict: McNemar exact test, pairing each embryo's calls, Holm-adjusted over the "
-             "pipeline pairs.\nAs the pipelines share embryos, overlapping CIs alone do not "
-             "mean no difference.",
-             fontsize=8, color=INK_MUTED, ha="left", va="bottom")
+    # fig.text(0.02, 0.01,
+    #          f"Accuracy = % of graded embryos whose poor / good call (p_poor ≥ {threshold:g}) "
+    #          "matches the truth; line = 95% CI.\n"
+    #          "Verdict: McNemar exact test, pairing each embryo's calls, Holm-adjusted over the "
+    #          "pipeline pairs.\nAs the pipelines share embryos, overlapping CIs alone do not "
+    #          "mean no difference.",
+    #          fontsize=8, color=INK_MUTED, ha="left", va="bottom")
     fig.tight_layout(rect=(0, 0.13, 1, 0.97 if not title else 0.95))
     return _finish(fig, out_path, plt)
 
@@ -427,7 +427,7 @@ def plot_roc(table: pd.DataFrame, configs: list[str], plt, out_path: Path | None
         for i, c in enumerate(configs):
             fpr, tpr, _ = roc_curve(t["truth_poor"], t[f"p_poor_{c}"])
             auc = roc_auc_score(t["truth_poor"], t[f"p_poor_{c}"])
-            ax.plot(fpr, tpr, color=CONFIG_COLORS[i], lw=2, label=f"{c}   AUC {auc:.3f}")
+            ax.plot(fpr, tpr, color=config_color(c), lw=2, label=f"{c}   AUC {auc:.3f}")
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
         ax.set_aspect("equal")

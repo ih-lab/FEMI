@@ -8,7 +8,7 @@ or pass a local copy with --dino_model (needs transformers >= 4.31).
 Reads {crops_dir}/{config}/{dataset}/{image} and writes, per config,
 {output_dir}/{config}/index.csv plus embeddings.npy and/or vectors.tsv + labels.tsv
 (--save_format; the TSVs feed the Embedding Comparator). Then writes
-pairwise_similarity.csv, summary.csv and similarity plots across configs.
+pairwise_similarity.csv, summary.csv, similarity plots and a PCA of the embeddings across configs.
 Configs with saved embeddings are skipped unless --overwrite.
 
 Run from preprocessing/ (writes {femi,dino}_embeddings/ under outputs/wcm2019_grade):
@@ -388,7 +388,7 @@ def plot_similarity_summary(pairs: pd.DataFrame, plt, out_path: Path | None = No
     ax.set_xticklabels(order)
     ax.set_xlabel("Pipeline pair")
     ax.set_ylabel(f"Cosine similarity of {model_name} [CLS] embedding")
-    ax.set_title(f"Same image, different crop pipeline\n(1.0 = {model_name} output unchanged)")
+    ax.set_title(f"Compare same image in different crop pipeline")
     fig.tight_layout()
     return _finish(fig, out_path, plt)
 
@@ -434,6 +434,50 @@ def plot_similarity_heatmap(pairs: pd.DataFrame, plt, out_path: Path | None = No
     return _finish(fig, out_path, plt)
 
 
+def plot_embedding_pca(output_dir: str, configs: list[str], plt, out_path: Path | None = None,
+                       model_name: str = "FEMI"):
+    """2D PCA of every config's embeddings. Points for the same image are joined by a
+    gray line (every image on small sets, the 40 that moved the most otherwise), so long
+    lines = crops that moved the encoder's output."""
+    per_config = {c: load_config_embeddings(output_dir, c) for c in configs}
+    shared = per_config[configs[0]].index
+    for c in configs[1:]:
+        shared = shared.intersection(per_config[c].index)
+    if len(shared) == 0:
+        log.warning("No images shared by every config - skipping PCA plot.")
+        return
+
+    stacked = np.concatenate([np.stack(per_config[c].loc[shared].to_numpy()) for c in configs])
+    centered = stacked - stacked.mean(axis=0)
+    _, s, vt = np.linalg.svd(centered, full_matrices=False)
+    coords = centered @ vt[:2].T
+    explained = (s[:2] ** 2) / np.sum(s ** 2)
+    coords = coords.reshape(len(configs), len(shared), 2)
+
+    # Lines for every image are readable only for small sets. On a large set,
+    # join just the images whose pipelines moved farthest apart.
+    if len(shared) <= 80:
+        line_idx = np.arange(len(shared))
+    else:
+        span = np.linalg.norm(coords.max(axis=0) - coords.min(axis=0), axis=1)
+        line_idx = np.argsort(span)[-40:]
+
+    fig, ax = plt.subplots(figsize=(6.5, 5.5))
+    for j in line_idx:
+        ax.plot(coords[:, j, 0], coords[:, j, 1], color="lightgray", lw=1, zorder=1)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    point_size = 36 if len(shared) <= 80 else 8
+    for k, c in enumerate(configs):
+        ax.scatter(coords[k, :, 0], coords[k, :, 1], s=point_size, color=colors[k % len(colors)],
+                   label=c, zorder=2, alpha=0.7, edgecolor="none")
+    ax.set_xlabel(f"PC1 ({explained[0]:.0%} of variance)")
+    ax.set_ylabel(f"PC2 ({explained[1]:.0%} of variance)")
+    ax.set_title(f"{model_name} embeddings by crop pipeline")
+    ax.legend(title="Pipeline")
+    fig.tight_layout()
+    return _finish(fig, out_path, plt)
+
+
 def plot_comparison(output_dir: str, configs: list[str], encoder: str = "femi") -> None:
     pair_path = Path(output_dir) / "pairwise_similarity.csv"
     if len(configs) < 2 or not pair_path.exists():
@@ -448,9 +492,11 @@ def plot_comparison(output_dir: str, configs: list[str], encoder: str = "femi") 
 
     pairs = pd.read_csv(pair_path)
     out = Path(output_dir)
-    names = [f"{encoder}_similarity_summary.png", f"{encoder}_similarity_heatmap.png"]
+    names = [f"{encoder}_similarity_summary.png", f"{encoder}_similarity_heatmap.png",
+             f"{encoder}_embedding_pca.png"]
     plot_similarity_summary(pairs, plt, out / names[0], ENCODER_NAMES[encoder])
     plot_similarity_heatmap(pairs, plt, out / names[1], ENCODER_NAMES[encoder])
+    plot_embedding_pca(output_dir, configs, plt, out / names[2], ENCODER_NAMES[encoder])
     log.info(f"Plots written to {out}: {', '.join(names)}")
 
 

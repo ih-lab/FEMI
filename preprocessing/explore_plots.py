@@ -122,7 +122,7 @@ seg = es.read_pipeline_outputs(SEGMENTER_EVAL_DIR)
 es.plot_pipeline_dice_iou(seg["summary_all"], seg["per_image_rows"]);
 
 # %% Bounding-box metrics
-es.plot_pipeline_bbox_metrics(seg["summary_all"]);
+es.plot_pipeline_bbox_metrics(seg["summary_all"], seg["per_image_rows"]);
 
 # %% Failure rates
 es.plot_pipeline_failure_rates(seg["summary_all"]);

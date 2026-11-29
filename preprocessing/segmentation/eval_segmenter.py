@@ -837,7 +837,7 @@ def plot_per_image_dice_iou(per_image_rows, threshold, out_path=None):
         ax.set_ylim(0, 1.05)
         ax.grid(axis="y", alpha=0.3)
 
-    fig.suptitle("Per-image score distribution (box = quartiles; dots = individual images)",
+    fig.suptitle("Per-image score distribution",
                  fontsize=11, y=1.02)
     fig.tight_layout()
     if out_path is None:
@@ -909,8 +909,7 @@ def plot_pipeline_dice_iou(summary_all, per_image_rows, out_path=None):
     ax.set_xticklabels(configs)
     ax.set_ylabel("score")
     ax.set_ylim(0, 1.08)
-    ax.set_title("Pipeline benchmark: post-contour-filtering mask quality (all datasets combined)\n"
-                 "(bars = mean over images; error bars = ±1 std)")
+    ax.set_title("Mean post-contour-filtering mask quality (error bars = ±1 std)")
     ax.legend(loc="lower right")
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
@@ -921,8 +920,20 @@ def plot_pipeline_dice_iou(summary_all, per_image_rows, out_path=None):
     print(f"Wrote pipeline Dice/IoU bar chart to {os.path.abspath(out_path)}")
 
 
-def plot_pipeline_bbox_metrics(summary_all, out_path=None):
-    """Bbox IoU vs. GT and embryo recall-in-bbox per config."""
+def bootstrap_mean_ci(values, n_boot=2000, seed=0, level=0.95):
+    """Percentile bootstrap CI of the mean, resampling images (fixed seed, so reproducible)."""
+    vals = np.asarray([v for v in values if v is not None], dtype=float)
+    if len(vals) < 2:
+        return float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    means = vals[rng.integers(0, len(vals), size=(n_boot, len(vals)))].mean(axis=1)
+    alpha = (1 - level) / 2
+    return float(np.quantile(means, alpha)), float(np.quantile(means, 1 - alpha))
+
+
+def plot_pipeline_bbox_metrics(summary_all, per_image_rows=None, out_path=None):
+    """Bbox IoU vs. GT and embryo recall-in-bbox per config; with `per_image_rows`,
+    error bars show the 95% bootstrap CI of each mean (images resampled)."""
     plt = _import_pyplot(out_path)
     if plt is None:
         return
@@ -934,21 +945,32 @@ def plot_pipeline_bbox_metrics(summary_all, out_path=None):
     recall_vals = [r["embryo_recall_in_bbox"] for r in summary_all]
     x = np.arange(len(configs))
     width = 0.35
+    errs = {}
+    for key, means in (("bbox_iou", bbox_iou_vals), ("embryo_recall_in_bbox", recall_vals)):
+        if per_image_rows is None:
+            errs[key] = None
+            continue
+        cis = [bootstrap_mean_ci([r[key] for r in per_image_rows if r["config"] == cfg]) for cfg in configs]
+        errs[key] = np.array([[m - lo for m, (lo, _) in zip(means, cis)],
+                              [hi - m for m, (_, hi) in zip(means, cis)]])
     fig, ax = plt.subplots(figsize=(max(7, 2.6 * len(configs)), 5))
-    b1 = ax.bar(x - width / 2, bbox_iou_vals, width, label="BBox IoU vs. GT", color="#55A868",
-               edgecolor="white", linewidth=0.8)
-    b2 = ax.bar(x + width / 2, recall_vals, width, label="Embryo recall in BBox", color="#8172B2",
-               edgecolor="white", linewidth=0.8)
-    for bars, means in ((b1, bbox_iou_vals), (b2, recall_vals)):
-        for bar, val in zip(bars, means):
-            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01, f"{val:.3f}",
+    b1 = ax.bar(x - width / 2, bbox_iou_vals, width, yerr=errs["bbox_iou"], capsize=4,
+                label="BBox IoU vs. GT", color="#55A868", edgecolor="white", linewidth=0.8)
+    b2 = ax.bar(x + width / 2, recall_vals, width, yerr=errs["embryo_recall_in_bbox"], capsize=4,
+                label="Embryo recall in BBox", color="#8172B2", edgecolor="white", linewidth=0.8)
+    for bars, means, err in ((b1, bbox_iou_vals, errs["bbox_iou"]),
+                             (b2, recall_vals, errs["embryo_recall_in_bbox"])):
+        for i, (bar, val) in enumerate(zip(bars, means)):
+            top = bar.get_height() + (err[1][i] if err is not None else 0)   # label above the CI cap
+            ax.text(bar.get_x() + bar.get_width() / 2, top + 0.01, f"{val:.3f}",
                     ha="center", va="bottom", fontsize=9)
     ax.set_xticks(x)
     ax.set_xticklabels(configs)
     ax.set_ylabel("score")
     ax.set_ylim(0, 1.08)
-    ax.set_title("Pipeline benchmark: crop/bounding-box quality vs. ground truth\n"
-                 "(all datasets combined)")
+    ax.set_title("Crop/bounding-box quality vs. ground truth\n"
+                 + ("(error bars = 95% bootstrap CI of the mean, images resampled)"
+                    if per_image_rows is not None else ""))
     ax.legend(loc="lower right")
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
@@ -986,8 +1008,7 @@ def plot_pipeline_failure_rates(summary_all, out_path=None):
     ax.set_xticklabels(configs)
     ax.set_ylabel("fraction of images")
     ax.set_ylim(0, 1.05)
-    ax.set_title("Pipeline benchmark: failure-mode / deployability rates\n"
-                 "(all datasets combined; lower is better for all four)")
+    ax.set_title("Failure-mode / deployability rates")
     ax.legend(loc="upper right", fontsize=8)
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
@@ -1033,8 +1054,7 @@ def plot_pipeline_per_image_box(per_image_rows, out_path=None):
         ax.set_title(f"{title} per image (post-contour mask)")
         ax.set_ylim(0, 1.05)
         ax.grid(axis="y", alpha=0.3)
-    fig.suptitle("Per-image pipeline score distribution, all datasets combined\n"
-                "(box = quartiles; dots = individual images)", fontsize=11, y=1.03)
+    fig.suptitle("Per-image pipeline score distribution", fontsize=11, y=1.03)
     fig.tight_layout()
     if out_path is None:
         return fig
@@ -1148,8 +1168,6 @@ def plot_pipeline_resources(resource_rows, out_path=None):
     ax.legend(fontsize=7, loc="upper center", ncol=3, frameon=False)
     ax.grid(axis="y", alpha=0.3)
 
-    fig.suptitle("Pipeline deployability: time + storage (all datasets combined)",
-                 fontsize=11, y=1.02)
     fig.tight_layout()
     if out_path is None:
         return fig
@@ -1191,8 +1209,7 @@ def plot_pipeline_latency_box(per_image_rows, out_path=None):
     ax.set_xticks(range(len(configs)))
     ax.set_xticklabels(configs)
     ax.set_ylabel("latency (ms / image)")
-    ax.set_title("Per-image end-to-end pipeline latency (CPU, batch size 1)\n"
-                 "box = quartiles; dots = individual images")
+    ax.set_title("Per-image end-to-end pipeline latency (CPU, batch size 1)")
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
     if out_path is None:
@@ -1566,7 +1583,8 @@ def run_pipeline_mode(args):
 
     plot_pipeline_dice_iou(summary_all, per_image_rows,
                            os.path.join(args.output_dir, "pipeline_dice_iou.png"))
-    plot_pipeline_bbox_metrics(summary_all, os.path.join(args.output_dir, "pipeline_bbox_metrics.png"))
+    plot_pipeline_bbox_metrics(summary_all, per_image_rows,
+                               os.path.join(args.output_dir, "pipeline_bbox_metrics.png"))
     plot_pipeline_failure_rates(summary_all, os.path.join(args.output_dir, "pipeline_failure_rates.png"))
     plot_pipeline_per_image_box(per_image_rows,
                                 os.path.join(args.output_dir, "pipeline_per_image_dice_iou.png"))

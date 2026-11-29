@@ -6,7 +6,8 @@ Scope2022 crops instead of a probe on frozen FEMI features.
 
 Writes folds.csv, training_log.csv, preds/{dataset}__{model}__{config}.csv and
 fold_models/{model}_{config}_fold{k}.pt (cached together; --overwrite retrains) and the
-scope2022/, wcm2019/ reports to {output_dir}. The fold models let new frames of a
+scope2022/, wcm2019/ reports to {output_dir} (or --report_dir, e.g. to compare a subset of
+configs without replacing the main report while reusing the cached models). The fold models let new frames of a
 Scope2022 embryo be scored by the model that never saw its patient.
 --gpus 0,1,3 runs one worker per GPU, with the configs dealt round-robin.
 
@@ -245,6 +246,8 @@ if __name__ == "__main__":
     parser.add_argument("--models", default="icm,te,bs",
                         help=f"Comma-separated grades to train, from {list(GRADE_LABELS)} (default: %(default)s)")
     parser.add_argument("--output_dir", default=str(OUTPUTS_DIR / "grade_resnet"))
+    parser.add_argument("--report_dir", default=None,
+                        help="Write the scope2022/, wcm2019/ reports here instead of --output_dir")
     parser.add_argument("--gpus", default="0",
                         help="Comma-separated GPU ids; several run one worker per GPU (default: %(default)s)")
     parser.add_argument("--n_folds", type=int, default=5, help="Patient folds; each trains on the rest")
@@ -329,5 +332,5 @@ if __name__ == "__main__":
         truth = load_truth(spec["annotation_file"], spec["id_col"], spec["grade_col"], spec["day_col"],
                            spec["missing_day"])
         log.info(f"===== {name} ({'held-out folds' if name == TRAIN_DATASET else 'external'}) =====")
-        report_comparison(preds, configs, args.threshold, truth, out / name,
+        report_comparison(preds, configs, args.threshold, truth, Path(args.report_dir or out) / name,
                           f"ResNet-18 · {spec['title']}")
